@@ -93,4 +93,9 @@ class StorageSetting extends BaseModel
     ];
 
     const S3_COMPATIBLE_STORAGE = ['s3', 'digitalocean', 'wasabi', 'minio'];
+
+    // S3-family disks plus any other non-local, Storage::disk()-backed
+    // location (e.g. google_drive) - used where code needs to know "this
+    // isn't served from public_path()", not specifically "is S3-compatible".
+    const NON_LOCAL_STORAGE = ['s3', 'digitalocean', 'wasabi', 'minio', 'google_drive'];
 }

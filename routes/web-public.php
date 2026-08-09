@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\HomeController;
 use App\Http\Controllers\FileController;
+use App\Http\Controllers\GoogleDriveFileController;
 use App\Http\Controllers\ImageController;
 use App\Http\Controllers\LoginController;
 
@@ -137,6 +138,13 @@ Route::get('cropper/{element}', [ImageController::class, 'cropper'])->name('crop
 Route::get('sync-user-permissions', [HomeController::class, 'syncPermissions'])->name('sync_user_permissions');
 
 Route::get('file/{type}/{path}', [FileController::class, 'getFile'])->name('file.getFile');
+
+// Signed, time-limited - mirrors S3's temporaryUrl() since Drive files are
+// kept private and streamed through the app rather than link-shared.
+Route::get('google-drive-file/{path}', [GoogleDriveFileController::class, 'stream'])
+    ->where('path', '.*')
+    ->name('files.google-drive-stream')
+    ->middleware('signed');
 
 // SIGNED URLS ->middleware('signed')
 Route::get('/proposal/{hash}', [HomeController::class, 'proposal'])->name('front.proposal')->middleware('signed');

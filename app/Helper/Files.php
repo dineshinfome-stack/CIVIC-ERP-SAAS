@@ -294,7 +294,7 @@ class Files
         $disk = Storage::disk(config('filesystems.default'));
 
         // Delete from Cloud
-        if (in_array(config('filesystems.default'), StorageSetting::S3_COMPATIBLE_STORAGE)) {
+        if (in_array(config('filesystems.default'), StorageSetting::NON_LOCAL_STORAGE)) {
             try {
                 if ($disk->exists($filePath)) {
                     $disk->delete($filePath);

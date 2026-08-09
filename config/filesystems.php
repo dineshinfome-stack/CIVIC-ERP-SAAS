@@ -106,6 +106,16 @@ return [
             'bucket' => env('MINIO_BUCKET'),
             'endpoint' => env('MINIO_ENDPOINT', ''),
         ],
+        'google_drive' => [
+            'driver' => 'google_drive',
+            // Populated at runtime by FileStorageCustomConfigProvider from the
+            // enabled StorageSetting row (filesystem = 'google_drive').
+            'client_id' => null,
+            'client_secret' => null,
+            'refresh_token' => null,
+            'access_token' => null,
+            'folder_id' => null,
+        ],
         'storage' => [
             'driver' => 'local',
             'root' => storage_path('app'),

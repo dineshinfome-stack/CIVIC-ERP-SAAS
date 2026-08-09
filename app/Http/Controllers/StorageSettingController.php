@@ -40,6 +40,7 @@ class StorageSettingController extends AccountBaseController
         $this->wasabiCredentials = StorageSetting::where('filesystem', 'wasabi')->first();
         $this->minioCredentials = StorageSetting::where('filesystem', 'minio')->first();
         $this->localCredentials = StorageSetting::where('filesystem', 'local')->first();
+        $this->googleDriveCredentials = StorageSetting::where('filesystem', 'google_drive')->first();
 
         if (!is_null($this->awsCredentials)) {
             $this->awsKeys = json_decode($this->awsCredentials->auth_keys);
@@ -57,6 +58,10 @@ class StorageSettingController extends AccountBaseController
             $this->minioKeys = json_decode($this->minioCredentials->auth_keys);
         }
 
+        if (!is_null($this->googleDriveCredentials)) {
+            $this->googleDriveKeys = json_decode($this->googleDriveCredentials->auth_keys);
+        }
+
         $this->localFilesCount = FileStorage::where('storage_location', 'local')->count();
 
         return view('storage-settings.index', $this->data);
@@ -69,6 +74,12 @@ class StorageSettingController extends AccountBaseController
      */
     public function store(StoreRequest $request)
     {
+        // Google Drive has no key/secret form - it's activated exclusively
+        // through the OAuth connect/callback flow, which is the only place
+        // that has a real access/refresh token to save.
+        if ($request->storage === 'google_drive') {
+            return Reply::error(__('app.storageSetting.connectGoogleDriveInstead'));
+        }
 
         StorageSetting::query()->update(['status' => 'disabled']);
 

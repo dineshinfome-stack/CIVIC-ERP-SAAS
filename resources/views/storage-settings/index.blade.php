@@ -53,6 +53,11 @@
                                     @if (isset($minioCredentials) && $minioCredentials->status == 'enabled') selected @endif>
                                     @lang('app.storageSetting.minio')
                             </option>
+                            <option value="google_drive"
+                                    data-content="<img src='{{ asset('img/google-icon.svg') }}' width='20' height='20' /> @lang('app.storageSetting.googleDrive')"
+                                    @if (isset($googleDriveCredentials) && $googleDriveCredentials->status == 'enabled') selected @endif>
+                                    @lang('app.storageSetting.googleDrive')
+                            </option>
                         </x-forms.select>
 
                     </div>
@@ -61,6 +66,7 @@
                     @include('storage-settings.digitalocean')
                     @include('storage-settings.wasabi')
                     @include('storage-settings.minio')
+                    @include('storage-settings.google-drive')
 
                 </div>
             </div>
@@ -86,6 +92,11 @@
                         </x-forms.button-secondary>
                         <x-forms.button-secondary id="test-aws" icon="location-arrow" class="minio-form mr-3">
                             @lang('app.storageSetting.testMinio')
+                        </x-forms.button-secondary>
+
+                        <x-forms.button-secondary id="test-aws" icon="location-arrow" class="googledrive-form mr-3"
+                                                   style="{{ (isset($googleDriveCredentials) && $googleDriveCredentials->status == 'enabled') ? '' : 'display:none;' }}">
+                            @lang('app.storageSetting.testGoogleDrive')
                         </x-forms.button-secondary>
 
                         @if($localFilesCount>0)
@@ -124,21 +135,24 @@
         });
 
         function toggleAwsLocal(type) {
+            const allForms = '.aws-form,.digitalocean-form,.wasabi-form,.minio-form,.googledrive-form';
             if (type === 'aws_s3') {
                 $('.aws-form').css('display', 'block');
-                $('.digitalocean-form').css('display', 'none');
-                $('.wasabi-form,.wasabi-form,.minio-form').css('display', 'none');
+                $(allForms).not('.aws-form').css('display', 'none');
             } else if (type === 'digitalocean') {
                 $('.digitalocean-form').css('display', 'block');
-                $('.aws-form,.wasabi-form,.minio-form').css('display', 'none');
+                $(allForms).not('.digitalocean-form').css('display', 'none');
             } else if (type === 'wasabi') {
                 $('.wasabi-form').css('display', 'block');
-                $('.aws-form,.digitalocean-form,.minio-form').css('display', 'none');
+                $(allForms).not('.wasabi-form').css('display', 'none');
             } else if (type === 'minio') {
                 $('.minio-form').css('display', 'block');
-                $('.aws-form,.digitalocean-form,.wasabi-form').css('display', 'none');
+                $(allForms).not('.minio-form').css('display', 'none');
+            } else if (type === 'google_drive') {
+                $('.googledrive-form').css('display', 'block');
+                $(allForms).not('.googledrive-form').css('display', 'none');
             } else if (type === 'local') {
-                $('.aws-form,.digitalocean-form,.wasabi-form,.move-form,.minio-form').css('display', 'none');
+                $(allForms + ',.move-form').css('display', 'none');
             }
         }
 

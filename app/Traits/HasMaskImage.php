@@ -12,7 +12,7 @@ trait HasMaskImage
     private function generateMaskedImageAppUrl($path): string
     {
         // Return local or s3 url for local storage and do not generate
-        if (!in_array(config('filesystems.default'), StorageSetting::S3_COMPATIBLE_STORAGE)) {
+        if (!in_array(config('filesystems.default'), StorageSetting::NON_LOCAL_STORAGE)) {
 
             return asset_url_local_s3($path);
         }

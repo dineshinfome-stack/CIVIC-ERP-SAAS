@@ -29,6 +29,7 @@ use App\Http\Controllers\ProjectSettingController;
 use App\Http\Controllers\PusherSettingsController;
 use App\Http\Controllers\RolePermissionController;
 use App\Http\Controllers\StorageSettingController;
+use App\Http\Controllers\StorageGoogleDriveAuthController;
 use App\Http\Controllers\TimeLogSettingController;
 use App\Http\Controllers\BusinessAddressController;
 use App\Http\Controllers\CurrencySettingController;
@@ -184,6 +185,9 @@ Route::group(['middleware' => 'auth', 'prefix' => 'account/settings'], function 
     Route::get('storage-settings/storage-test-modal/{type}', [StorageSettingController::class, 'awsTestModal'])->name('storage-settings.aws_test_modal');
     Route::post('storage-settings/aws-test', [StorageSettingController::class, 'awsTest'])->name('storage-settings.aws_test');
     Route::resource('storage-settings', StorageSettingController::class);
+    Route::get('storage-settings/google-drive/connect', [StorageGoogleDriveAuthController::class, 'connect'])->name('storage-settings.google-drive.connect');
+    Route::get('storage-settings/google-drive/callback', [StorageGoogleDriveAuthController::class, 'callback'])->name('storage-settings.google-drive.callback');
+    Route::delete('storage-settings/google-drive/disconnect', [StorageGoogleDriveAuthController::class, 'disconnect'])->name('storage-settings.google-drive.disconnect');
 
     // Language settings
     Route::get('language-settings/auto-translate', [LanguageSettingController::class, 'autoTranslate'])->name('language_settings.auto_translate');

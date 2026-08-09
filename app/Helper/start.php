@@ -431,6 +431,27 @@ if (!function_exists('asset_url_local_s3')) {
     // @codingStandardsIgnoreLine
     function asset_url_local_s3($path)
     {
+        if (config('filesystems.default') === 'google_drive') {
+            // Drive files are private and streamed through the app (no
+            // temporaryUrl()/presigned-link support), so build a signed,
+            // time-limited route URL instead - same TTL as the S3 branch.
+            $cacheKey = 'google_drive-' . $path;
+
+            if (\Illuminate\Support\Facades\Cache::has($cacheKey)) {
+                return \Illuminate\Support\Facades\Cache::get($cacheKey);
+            }
+
+            $signedUrl = \Illuminate\Support\Facades\URL::temporarySignedRoute(
+                'files.google-drive-stream',
+                now()->addMinutes(StorageSetting::HASH_TEMP_FILE_TIME),
+                ['path' => $path]
+            );
+
+            \Illuminate\Support\Facades\Cache::put($cacheKey, $signedUrl, StorageSetting::HASH_TEMP_FILE_TIME * 60);
+
+            return $signedUrl;
+        }
+
         if (in_array(config('filesystems.default'), StorageSetting::S3_COMPATIBLE_STORAGE)) {
             // Check if the URL is already cached
             if (\Illuminate\Support\Facades\Cache::has(config('filesystems.default') . '-' . $path)) {
@@ -461,7 +482,7 @@ if (!function_exists('download_local_s3')) {
     function download_local_s3($file, $path)
     {
 
-        if (in_array(config('filesystems.default'), StorageSetting::S3_COMPATIBLE_STORAGE)) {
+        if (in_array(config('filesystems.default'), StorageSetting::NON_LOCAL_STORAGE)) {
             return Storage::disk(config('filesystems.default'))->download($path, basename($file->filename));
         }
 
