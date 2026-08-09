@@ -11,6 +11,16 @@ class SubdomainCheck
 {
 
     /**
+     * The app's base path (e.g. "/civicdemo/public"), empty when the app is
+     * hosted at its domain root. Redirects below need this because they are
+     * built from a bare host, not Laravel's request-aware url() helper.
+     */
+    protected function basePath(): string
+    {
+        return rtrim(parse_url(url('/'), PHP_URL_PATH) ?? '', '/');
+    }
+
+    /**
      * Handle an incoming request.
      *
      * @param Request $request
@@ -33,11 +43,9 @@ class SubdomainCheck
         // If the main application is installed on sub_domain
         // Example main application is installed on froiden.worksuite-saas.test
         if ($rootCrmSubDomain !== null && $rootCrmSubDomain == $host) {
-            // Check login page
-            if ($routeName === 'login') {
-                return redirect('//' . $host . '/signin');
-            }
-
+            // Show the real login form on the main domain (e.g. for the
+            // superadmin account, which has no company/subdomain) instead of
+            // sending every visitor through the company-URL gate.
             return $next($request);
         }
 
@@ -77,10 +85,11 @@ class SubdomainCheck
         // Check login page
         if ($routeName === 'login') {
 
-            // If opened login in main domain then redirect to workspace login page
+            // Show the real login form on the main domain (e.g. for the
+            // superadmin account, which has no company/subdomain).
             // https://worksuite-saas.test/login
             if ($root == $host) {
-                return redirect('//' . $root . '/signin');
+                return $next($request);
             }
 
             // Show Company Not found Error Page
@@ -94,16 +103,16 @@ class SubdomainCheck
 
         // Redirect to forgot-password when from 325 page
         if ($routeName == 'front.forgot-company') {
-            return redirect('//' . $root . '/forgot-company');
+            return redirect('//' . $root . $this->basePath() . '/forgot-company');
         }
 
         // Redirect to signup when from 325 page
         if ($routeName == 'front.signup.index') {
-            return redirect('//' . $root . '/signup');
+            return redirect('//' . $root . $this->basePath() . '/signup');
         }
 
         // If sub-domain do not exist in database then redirect to works
-        return redirect('//' . $root . '/signin');
+        return redirect('//' . $root . $this->basePath() . '/signin');
     }
 
     public function companyNotFound(): void
@@ -123,8 +132,8 @@ class SubdomainCheck
         }
 
         // Build signup and forgot-company links
-        $signupLink = '//' . $domain . '/signup';
-        $forgetLink = '//' . $domain . '/forgot-company';
+        $signupLink = '//' . $domain . $this->basePath() . '/signup';
+        $forgetLink = '//' . $domain . $this->basePath() . '/forgot-company';
 
         // Abort with custom HTTP status code and message
         abort(325, __('subdomain::app.companyNotFound'), ['signup' => $signupLink, 'forgot-company' => $forgetLink]);
