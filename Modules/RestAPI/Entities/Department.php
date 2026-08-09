@@ -25,9 +25,9 @@ class Department extends Team
         'team_name',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(TeamObserver::class);
     }
 }

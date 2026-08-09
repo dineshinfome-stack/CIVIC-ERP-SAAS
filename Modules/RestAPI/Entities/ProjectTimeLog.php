@@ -50,9 +50,9 @@ class ProjectTimeLog extends \App\Models\ProjectTimeLog
         'user_id',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(ProjectTimelogObserver::class);
     }
 

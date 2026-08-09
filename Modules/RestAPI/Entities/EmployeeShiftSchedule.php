@@ -38,9 +38,9 @@ class EmployeeShiftSchedule extends \App\Models\EmployeeShiftSchedule
         'shift_end_time',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
     }
 
     public function visibleTo(\App\Models\User $user)

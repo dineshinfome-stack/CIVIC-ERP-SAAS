@@ -10,7 +10,6 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
-use App\Observers\SuperAdmin\SupportTicketObserver;
 
 /**
  * App\Models\SuperAdmin\SupportTicket
@@ -71,13 +70,6 @@ class SupportTicket extends BaseModel
     ];
 
     protected $appends = ['created_on', 'updated_on'];
-
-    protected static function boot()
-    {
-        parent::boot();
-
-        static::observe(SupportTicketObserver::class);
-    }
 
     public function requester(): BelongsTo
     {

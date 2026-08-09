@@ -42,9 +42,9 @@ class Notice extends \App\Models\Notice
         'created_at'
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(NoticeObserver::class);
     }
 

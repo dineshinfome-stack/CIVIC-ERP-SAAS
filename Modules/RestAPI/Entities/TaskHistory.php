@@ -43,8 +43,8 @@ class TaskHistory extends \App\Models\TaskHistory
         'board_column.id',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
     }
 }

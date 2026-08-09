@@ -39,9 +39,9 @@ class Invoice extends \App\Models\Invoice
 
     protected $appends = ['original_invoice_number'];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(InvoiceObserver::class);
     }
 

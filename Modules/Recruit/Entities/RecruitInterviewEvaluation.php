@@ -6,19 +6,12 @@ use App\Models\BaseModel;
 use App\Models\User;
 use App\Traits\HasCompany;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
-use Modules\Recruit\Observers\EvaluationObserver;
 
 class RecruitInterviewEvaluation extends BaseModel
 {
     use HasCompany;
 
     protected $fillable = [];
-
-    public static function boot()
-    {
-        parent::boot();
-        static::observe(EvaluationObserver::class);
-    }
 
     public function status(): BelongsTo
     {

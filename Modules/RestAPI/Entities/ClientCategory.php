@@ -14,9 +14,9 @@ class ClientCategory extends \App\Models\ClientCategory
 
     protected $filterable = ['category_name'];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(ClientCategoryObserver::class);
     }
 }

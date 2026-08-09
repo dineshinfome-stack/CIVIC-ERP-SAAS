@@ -26,9 +26,9 @@ class Product extends \App\Models\Product
         'taxes',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(ProductObserver::class);
     }
 }

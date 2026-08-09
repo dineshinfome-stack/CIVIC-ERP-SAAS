@@ -32,9 +32,9 @@ class Client extends \App\Models\User
         'client_details.sub_category_id',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(UserObserver::class);
     }
 

@@ -31,9 +31,9 @@ class TaskboardColumn extends \App\Models\TaskboardColumn
         'slug',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(TaskBoardColumnObserver::class);
     }
 }

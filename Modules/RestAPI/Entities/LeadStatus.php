@@ -14,9 +14,9 @@ class LeadStatus extends \App\Models\LeadStatus
 
     protected $filterable = ['type', 'priority', 'default', 'label_color'];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(LeadStatusObserver::class);
     }
 }

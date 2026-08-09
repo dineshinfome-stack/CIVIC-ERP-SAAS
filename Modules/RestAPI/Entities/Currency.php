@@ -15,9 +15,9 @@ class Currency extends \App\Models\Currency
         'company_id',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(CurrencyObserver::class);
     }
 

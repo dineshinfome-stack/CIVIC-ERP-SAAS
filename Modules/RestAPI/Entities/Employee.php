@@ -12,9 +12,9 @@ use Illuminate\Support\Facades\DB;
 
 class Employee extends \App\Models\User
 {
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(UserObserver::class);
     }
 

@@ -14,9 +14,9 @@ class RecruitInterviewEmployees extends BaseModel
 {
     protected $fillable = ['user_id', 'recruit_interview_schedule_id'];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(InterviewEmployeeObserver::class);
     }
 

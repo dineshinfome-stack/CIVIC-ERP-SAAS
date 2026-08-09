@@ -17,9 +17,9 @@ class RecruitCandidateFollowUp extends BaseModel
 
     protected $dates = ['next_follow_up_date', 'created_at'];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(RecruitCandidateFollowUpObserver::class);
     }
 

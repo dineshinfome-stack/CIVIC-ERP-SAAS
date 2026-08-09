@@ -33,9 +33,9 @@ class TicketReply extends \App\Models\TicketReply
         'user_id',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(TicketReplyObserver::class);
     }
 

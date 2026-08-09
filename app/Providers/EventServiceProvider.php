@@ -495,7 +495,9 @@ use Illuminate\Auth\Events\Login;
 use Illuminate\Foundation\Support\Providers\EventServiceProvider as ServiceProvider;
 use App\Models\PackageUpdateNotify;
 use App\Listeners\SuperAdmin\PackageUpdateNotifyListener;
+use App\Models\SuperAdmin\SupportTicket;
 use App\Observers\SuperAdmin\PackageUpdateNotifyObserver;
+use App\Observers\SuperAdmin\SupportTicketObserver;
 use App\Events\SuperAdmin\PackageUpdateNotifyEvent;
 
 class EventServiceProvider extends ServiceProvider
@@ -760,6 +762,7 @@ class EventServiceProvider extends ServiceProvider
         AttendanceRegularisation::class => [AttendanceRegularisationObserver::class],
 
         PackageUpdateNotify::class => [PackageUpdateNotifyObserver::class],
+        SupportTicket::class => [SupportTicketObserver::class],
     ];
 
 }

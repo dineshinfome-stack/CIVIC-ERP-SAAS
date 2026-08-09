@@ -51,9 +51,9 @@ class Lead extends \App\Models\Lead
         'next_follow_up',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(LeadObserver::class);
     }
 

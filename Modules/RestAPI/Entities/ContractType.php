@@ -27,9 +27,9 @@ class ContractType extends \App\Models\ContractType
     //endregion
 
     //region Boot
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(ContractTypeObserver::class);
     }
 }

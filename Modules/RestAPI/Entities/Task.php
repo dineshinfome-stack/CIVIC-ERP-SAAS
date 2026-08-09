@@ -62,9 +62,9 @@ class Task extends \App\Models\Task
         'created_by',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(TaskObserver::class);
     }
 

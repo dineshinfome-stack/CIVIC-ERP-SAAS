@@ -29,9 +29,9 @@ class TaskFile extends \App\Models\TaskFile
         parent::__construct($attributes);
     }
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(TaskFileObserver::class);
     }
 

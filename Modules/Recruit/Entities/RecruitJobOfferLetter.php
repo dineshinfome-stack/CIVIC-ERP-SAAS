@@ -8,7 +8,6 @@ use App\Traits\HasCompany;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Notifications\Notifiable;
-use Modules\Recruit\Observers\OfferLetterObserver;
 
 class RecruitJobOfferLetter extends BaseModel
 {
@@ -20,12 +19,6 @@ class RecruitJobOfferLetter extends BaseModel
     protected $dates = ['jobExpireDate', 'expJoinDate', 'created_at', 'offer_accept_at', 'job_expire', 'expected_joining_date'];
 
     protected $fillable = [];
-
-    public static function boot()
-    {
-        parent::boot();
-        static::observe(OfferLetterObserver::class);
-    }
 
     public function getFileUrlAttribute()
     {

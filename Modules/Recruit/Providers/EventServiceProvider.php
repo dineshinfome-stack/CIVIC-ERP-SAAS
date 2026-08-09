@@ -9,6 +9,7 @@ use Modules\Recruit\Entities\ApplicationSource;
 use Modules\Recruit\Entities\RecruitApplicationStatus;
 use Modules\Recruit\Entities\RecruitCandidateDatabase;
 use Modules\Recruit\Entities\RecruitCandidateFollowUp;
+use Modules\Recruit\Entities\RecruitCustomQuestion;
 use Modules\Recruit\Entities\RecruitEmailNotificationSetting;
 use Modules\Recruit\Entities\Recruiter;
 use Modules\Recruit\Entities\RecruitFooterLink;
@@ -64,12 +65,15 @@ use Modules\Recruit\Listeners\UpdateInterviewScheduleListener;
 use Modules\Recruit\Listeners\UpdateJobApplicationListener;
 use Modules\Recruit\Listeners\UpdateJobListener;
 use Modules\Recruit\Listeners\UpdateOfferLetterListener;
+use Modules\Recruit\Observers\EvaluationObserver;
 use Modules\Recruit\Observers\InterviewScheduleObserver;
 use Modules\Recruit\Observers\JobApplicationsObserver;
 use Modules\Recruit\Observers\JobsObserver;
+use Modules\Recruit\Observers\OfferLetterObserver;
 use Modules\Recruit\Observers\RecruitApplicationStatusObserver;
 use Modules\Recruit\Observers\RecruitCandidateDatabaseObserver;
 use Modules\Recruit\Observers\RecruitCandidateFollowUpObserver;
+use Modules\Recruit\Observers\RecruitCustomQuestionObserver;
 use Modules\Recruit\Observers\RecruitEmailNotificationObserver;
 use Modules\Recruit\Observers\RecruiterObserver;
 use Modules\Recruit\Observers\RecruitFooterLinkObserver;
@@ -124,17 +128,18 @@ class EventServiceProvider extends ServiceProvider
         RecruitInterviewSchedule::class => [InterviewScheduleObserver::class],
         RecruitEmailNotificationSetting::class => [RecruitEmailNotificationObserver::class],
         RecruitCandidateDatabase::class => [RecruitCandidateDatabaseObserver::class],
-        RecruitJobOfferLetter::class => [RecruitJobOfferLetterObserver::class],
+        RecruitJobOfferLetter::class => [RecruitJobOfferLetterObserver::class, OfferLetterObserver::class],
         RecruitJobCategory::class => [RecruitJobCategoryObserver::class],
         RecruitJobSubCategory::class => [RecruitJobSubCategoryObserver::class],
         RecruitApplicationStatus::class => [RecruitApplicationStatusObserver::class],
         Recruiter::class => [RecruiterObserver::class],
-        RecruitInterviewEvaluation::class => [RecruitInterviewEvaluationObserver::class],
+        RecruitInterviewEvaluation::class => [RecruitInterviewEvaluationObserver::class, EvaluationObserver::class],
         RecruitRecommendationStatus::class => [RecruitRecommendationStatusObserver::class],
         RecruitJobAddress::class => [RecruitJobAddressObserver::class],
         RecruitSelectedSalaryComponent::class => [RecruitSelectedSalaryComponentObserver::class],
         RecruitSalaryStructure::class => [RecruitSalaryStructureObserver::class],
         RecruitCandidateFollowUp::class => [RecruitCandidateFollowUpObserver::class],
         ApplicationSource::class => [RecruitSourceObserver::class],
+        RecruitCustomQuestion::class => [RecruitCustomQuestionObserver::class],
     ];
 }

@@ -14,9 +14,9 @@ class RecruitJobOfferLetterFiles extends BaseModel
 
     protected $fillable = [];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(OfferLetterFileObserver::class);
     }
 

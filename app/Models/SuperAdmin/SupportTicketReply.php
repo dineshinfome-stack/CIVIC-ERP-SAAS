@@ -48,7 +48,7 @@ class SupportTicketReply extends BaseModel
 
     protected static function boot()
     {
-        parent::boot();
+        parent::booted();
 
         static::observe(SupportTicketReplyObserver::class);
     }

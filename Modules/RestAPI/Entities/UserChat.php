@@ -57,9 +57,9 @@ class UserChat extends \App\Models\UserChat
         'message',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(NewChatObserver::class);
     }
 

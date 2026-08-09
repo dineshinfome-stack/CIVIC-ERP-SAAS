@@ -33,9 +33,9 @@ class Holiday extends \App\Models\Holiday
 
     //endregion
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(HolidayObserver::class);
     }
 

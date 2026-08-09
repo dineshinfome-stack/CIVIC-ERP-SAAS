@@ -12,9 +12,9 @@ class LeadSource extends \App\Models\LeadSource
 
     protected $filterable = ['type'];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(LeadSourceObserver::class);
     }
 }

@@ -36,9 +36,9 @@ class Event extends \App\Models\Event
         'id',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(EventObserver::class);
     }
 }

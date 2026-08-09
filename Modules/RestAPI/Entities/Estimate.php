@@ -31,9 +31,9 @@ class Estimate extends \App\Models\Estimate
         'status',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(EstimateObserver::class);
     }
 

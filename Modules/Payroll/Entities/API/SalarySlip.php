@@ -73,9 +73,9 @@ class SalarySlip extends EntitiesSalarySlip
 
     protected $appends = ['duration', 'default_currency_price'];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(SalarySlipObserver::class);
     }
 

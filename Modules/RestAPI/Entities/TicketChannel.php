@@ -24,9 +24,9 @@ class TicketChannel extends \App\Models\TicketChannel
         'channel_name',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(TicketChannelObserver::class);
     }
 

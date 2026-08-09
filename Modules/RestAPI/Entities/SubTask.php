@@ -31,9 +31,9 @@ class SubTask extends \App\Models\SubTask
         'status',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(SubTaskObserver::class);
     }
 }

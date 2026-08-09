@@ -14,9 +14,9 @@ class LeadCategory extends \App\Models\LeadCategory
 
     protected $filterable = ['category_name'];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(LeadCategoryObserver::class);
     }
 }

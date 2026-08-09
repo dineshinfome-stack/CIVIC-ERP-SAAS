@@ -61,7 +61,7 @@ class OfflineInvoice extends BaseModel
 
     protected static function boot()
     {
-        parent::boot();
+        parent::booted();
 
         static::observe(OfflineInvoiceObserver::class);
 

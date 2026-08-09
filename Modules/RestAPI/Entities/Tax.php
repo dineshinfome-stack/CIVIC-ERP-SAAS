@@ -25,9 +25,9 @@ class Tax extends \App\Models\Tax
         'tax_name',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(TaxObserver::class);
     }
 

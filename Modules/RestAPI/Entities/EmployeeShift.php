@@ -40,8 +40,8 @@ class EmployeeShift extends \App\Models\EmployeeShift
         'shift_name',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
     }
 }

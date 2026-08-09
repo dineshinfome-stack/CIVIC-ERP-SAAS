@@ -19,7 +19,7 @@ class ClientPayment extends BaseModel
 
     protected static function boot()
     {
-        parent::boot();
+        parent::booted();
         static::observe(InvoicePaymentReceivedObserver::class);
     }
 

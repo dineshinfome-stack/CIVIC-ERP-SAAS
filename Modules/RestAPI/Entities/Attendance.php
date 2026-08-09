@@ -34,9 +34,9 @@ class Attendance extends \App\Models\Attendance
 
     protected $appends = ['clock_in_date'];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(AttendanceObserver::class);
     }
 

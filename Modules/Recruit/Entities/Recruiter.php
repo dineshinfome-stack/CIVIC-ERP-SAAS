@@ -7,17 +7,10 @@ use App\Models\EmployeeDetails;
 use App\Models\User;
 use App\Traits\HasCompany;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
-use Modules\Recruit\Observers\RecruiterObserver;
 
 class Recruiter extends BaseModel
 {
     use HasCompany;
-
-    public static function boot()
-    {
-        parent::boot();
-        static::observe(RecruiterObserver::class);
-    }
 
     protected $fillable = [];
 

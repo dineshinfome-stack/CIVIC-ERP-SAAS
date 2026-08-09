@@ -18,8 +18,8 @@ class ProjectStatus extends \App\Models\ProjectStatusSetting
         'status_name',
     ];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
     }
 }

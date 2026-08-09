@@ -19,9 +19,9 @@ class ProjectMember extends BaseModel
 
     protected $filterable = ['user_id', 'project_id'];
 
-    public static function boot()
+    protected static function booted()
     {
-        parent::boot();
+        parent::booted();
         static::observe(ProjectMemberObserver::class);
     }
 
