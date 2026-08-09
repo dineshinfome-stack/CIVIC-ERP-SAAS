@@ -161,8 +161,14 @@ class FileStorageCustomConfigProvider extends ServiceProvider
 
             $service = new \Google_Service_Drive($client);
             $adapter = new \Masbug\Flysystem\GoogleDriveAdapter($service, $config['folder_id'] ?: null);
+            $flysystem = new \League\Flysystem\Filesystem($adapter);
 
-            return new \League\Flysystem\Filesystem($adapter);
+            // Storage::extend() doesn't auto-wrap custom drivers the way
+            // Laravel's built-in ones are wrapped - without this, the rest
+            // of the app's Storage::disk() calls (exists(), putFileAs(),
+            // download(), response()) are undefined on the raw Flysystem
+            // Filesystem instance.
+            return new \Illuminate\Filesystem\FilesystemAdapter($flysystem, $adapter, $config);
         });
     }
 }

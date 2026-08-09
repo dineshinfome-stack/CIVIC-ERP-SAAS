@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(Get-Process httpd -ErrorAction SilentlyContinue)",
+      "PowerShell(D:\\\\xampp\\\\apache\\\\bin\\\\httpd.exe -k restart 2>&1)",
+      "PowerShell(D:\\\\xampp\\\\apache\\\\bin\\\\httpd.exe -k stop 2>&1)",
+      "PowerShell(Start-Process -FilePath \"D:\\\\xampp\\\\apache\\\\bin\\\\httpd.exe\" -WindowStyle Hidden)",
+      "PowerShell(php -r \"echo ini_get\\('curl.cainfo'\\) . PHP_EOL;\")",
+      "PowerShell(Stop-Process -Force)",
+      "PowerShell(Start-Process -FilePath \"D:\\\\xampp\\\\apache_start.bat\" -WindowStyle Hidden)",
+      "PowerShell(php -r \"`$ch = curl_init\\('https://oauth2.googleapis.com/token'\\); curl_setopt\\(`$ch, CURLOPT_RETURNTRANSFER, true\\); curl_setopt\\(`$ch, CURLOPT_POST, true\\); `$result = curl_exec\\(`$ch\\); if \\(curl_errno\\(`$ch\\)\\) { echo 'CURL ERROR: ' . curl_error\\(`$ch\\); } else { echo 'SSL handshake OK, HTTP status: ' . curl_getinfo\\(`$ch, CURLINFO_HTTP_CODE\\); } curl_close\\(`$ch\\);\")"
+    ]
+  }
+}
