@@ -28,14 +28,16 @@ class StorageGoogleDriveAuthController extends AccountBaseController
     /**
      * This flow's own callback URL - deliberately separate from Calendar's
      * account/settings/google-auth, so the two OAuth flows never collide.
+     *
+     * Uses route() (not manual scheme+host concatenation like GoogleOAuth's
+     * setGoogleoAuthConfig()) so it correctly includes the app's actual base
+     * path when hosted under a subfolder - a bare "scheme://host" string
+     * silently drops that prefix, which sends Google a redirect_uri that
+     * doesn't match what's registered and gets the whole request rejected.
      */
     protected function redirectUri(): string
     {
-        $subdomain = config('app.main_application_subdomain');
-        $rootCrmSubDomain = preg_replace('#^https?://#', '', $subdomain);
-        $domain = request()->getScheme() . '://' . ($rootCrmSubDomain ?: getDomain());
-
-        return $domain . '/account/settings/storage-settings/google-drive/callback';
+        return route('storage-settings.google-drive.callback');
     }
 
     /**
