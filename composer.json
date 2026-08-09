@@ -53,6 +53,7 @@
         "maatwebsite/excel": "^3.1.41",
         "macellan/laravel-zip": "^1.0",
         "mailchimp/marketing": "^3.0",
+        "masbug/flysystem-google-drive-ext": "*",
         "mollie/laravel-mollie": "^4.1",
         "nwidart/laravel-modules": "10.0.6",
         "opcodesio/log-viewer": "^3.24",
@@ -159,7 +160,8 @@
         },
         "google/apiclient-services": [
             "Calendar",
-            "Oauth2"
+            "Oauth2",
+            "Drive"
         ],
         "aws/aws-sdk-php": [
             "S3"
