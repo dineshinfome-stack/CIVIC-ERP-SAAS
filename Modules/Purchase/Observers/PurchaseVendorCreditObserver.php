@@ -113,7 +113,16 @@ class PurchaseVendorCreditObserver
 
                     if($image && (isset(request()->image_id[$key]) && $invoiceOldImage[$key] != ''))
                     {
-                        $estimateOldImg = PurchaseVendorCreditItemImage::where('id', request()->image_id[$key])->first();
+                        // Scoped via the owning item's company_id, not a bare id lookup:
+                        // request()->image_id is client-supplied, and duplicateImageStore()
+                        // below copies the referenced file's bytes into this item - an
+                        // unscoped lookup would let a company read/copy another company's
+                        // uploaded file by guessing its image id. Per Phase 0 finding C1.
+                        $estimateOldImg = PurchaseVendorCreditItemImage::where('id', request()->image_id[$key])
+                            ->whereHas('item', function ($query) {
+                                $query->where('company_id', company()->id);
+                            })
+                            ->first();
 
                         if (isset($vendorCreditItem)) {
                             $this->duplicateImageStore($estimateOldImg, $vendorCreditItem);
@@ -175,15 +184,29 @@ class PurchaseVendorCreditObserver
 
                 if (!empty($request->item_name) && is_array($request->item_name)) {
                     // Step1 - Delete all invoice items which are not avaialable
+                    // credit_id already anchors this to the already-company-scoped
+                    // $vendorCredit, so this was already safe; company_id is added for
+                    // defense-in-depth consistency with the rest of this fix (Phase 0
+                    // finding C1).
                     if (!empty($item_ids)) {
-                        PurchaseVendorItem::whereNotIn('id', $item_ids)->where('credit_id', $vendorCredit->id)->delete();
+                        PurchaseVendorItem::whereNotIn('id', $item_ids)
+                            ->where('credit_id', $vendorCredit->id)
+                            ->where('company_id', $vendorCredit->company_id)
+                            ->delete();
                     }
 
                     // Step2&3 - Find old invoices items, update it and check if images are newer or older
                     foreach ($items as $key => $item) {
                         $invoice_item_id = isset($item_ids[$key]) ? $item_ids[$key] : 0;
 
-                        $vendorCreditItem = PurchaseVendorItem::find($invoice_item_id);
+                        // Scoped by credit_id, not a bare find(): $item_ids comes directly from
+                        // request()->item_ids, so an unscoped find() would let a submitted ID
+                        // belonging to ANY company's vendor-credit item be silently reassigned
+                        // (credit_id overwritten below) into this company's vendor credit - a
+                        // cross-tenant takeover. Scoping to the already-company-resolved
+                        // $vendorCredit means a foreign ID simply finds nothing here and falls
+                        // through to "create a new item" instead, per Phase 0 finding C1.
+                        $vendorCreditItem = PurchaseVendorItem::where('credit_id', $vendorCredit->id)->find($invoice_item_id);
 
                         if ($vendorCreditItem === null) {
                             $vendorCreditItem = new PurchaseVendorItem();

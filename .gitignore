@@ -8,6 +8,9 @@
 /vendor
 .env
 .env.backup
+.env.testing
+.env.testing.local
+.env.*.local
 .phpunit.result.cache
 Homestead.json
 Homestead.yaml

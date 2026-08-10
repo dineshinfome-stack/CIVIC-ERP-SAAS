@@ -221,8 +221,6 @@ class CreditNoteController extends AccountBaseController
             $invoice->save();
         }
 
-        DB::commit();
-
         foreach ($items as $key => $item) :
             if (!is_null($item)) {
                 $creditNoteItem = CreditNoteItem::create([
@@ -252,6 +250,7 @@ class CreditNoteController extends AccountBaseController
 
         endforeach;
 
+        DB::commit();
 
         // Log search
         $this->logSearchEntry($creditNote->id, $creditNote->cn_number, 'creditnotes.show', 'creditNote');

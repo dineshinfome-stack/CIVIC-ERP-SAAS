@@ -1,0 +1,44 @@
+# Phase 0 — Transaction Safety & Consistency Audit
+
+## Summary table
+
+| Flow | Header+lines atomic? | Side effects outside transaction? | Events before commit? | Race-prone numbering? | Notes |
+|---|---|---|---|---|---|
+| Order create/update | **No** — items created in `OrderObserver::created()`, no transaction at all | Yes (item creation itself) | N/A (no transaction to be "before") | Yes — `order_number`, no DB unique index | |
+| Order → Invoice+Payment cascade (`changeStatus`) | **No** — entire cascade (Invoice create, N×InvoiceItems create, Payment create, Invoice status update) has no transaction | Yes, entirely | N/A | Yes — `Invoice::lastInvoiceNumber()` computed with no lock | Two independent reimplementations of this cascade exist |
+| Order → Credit Note (`createCreditNote`) | **Partially** — header+invoice-status update ARE wrapped in `DB::beginTransaction()`/`commit()`; `CreditNoteItem` loop runs **after** commit | Yes (item loop) | N/A | Yes — `CreditNotes::count()+1`, no DB unique index | Confirmed reachable partial-write |
+| Invoice create/update | **No** — items created in `InvoiceObserver::created()`, no transaction | Yes | N/A | Only table in this domain WITH a DB unique index (`invoice_number`+`company_id`) — races become a 500 error, not silent duplication | |
+| Invoice + Payment | **No** — Payment insert and the observer's Invoice/BankTransaction/BankAccount updates are separate, unguarded `->save()` calls | Yes | N/A | N/A | `PaymentObserver::created()` is the authoritative recompute path |
+| Credit Note create (`CreditNoteController::store`) | **Partially** — same pattern as Order's `createCreditNote`: header+invoice update committed, items created after | Yes (item loop) | N/A | Yes — `cn_number` client-trusted, no DB unique index | Also auto-creates a `Payment` via `CreditNoteObserver::created()`, unguarded |
+| Purchase Order create/update | **No** — items+taxes created in `PurchaseOrderObserver::created()`, no transaction | Yes | N/A | Yes — `MAX(purchase_order_number)+1`, no DB unique index | Delivery-triggered stock bump is a further unguarded side effect |
+| Purchase Bill create | **No transaction; N/A for lines** (Bill has no owned lines) | N/A | N/A | Yes — `MAX(purchase_bill_number)+1`, no DB unique index | |
+| Vendor Credit create | **No** — items created in `PurchaseVendorCreditObserver::created()`, no transaction | Yes (items, image uploads, bill flag flip) | N/A | Yes — `MAX(credit_note_no)+1`, no DB unique index; displayed number uses a *different* sequence (`id`-based) | |
+| Vendor Credit → apply to bill (`applyBillCredit`) | **No** — loop over target invoices/bills, each iteration's Payment+status-update is unguarded | Yes | N/A | N/A | Mid-loop failure leaves earlier iterations applied, later ones not |
+| Inventory Adjustment create/status-change | **Yes** — the only flow in the whole audited surface with an explicit `DB::beginTransaction()`/`commit()` around header+line writes | No (this is the positive example) | N/A | N/A | **No explicit `try/catch`+`rollBack()`** — relies on Laravel's default uncaught-exception teardown rather than a deliberate safety net |
+
+## Specific flags (per the audit's requested checklist)
+
+- **Commits occurring before line creation**: confirmed in `OrderController::createCreditNote()` and `CreditNoteController::store()` — both `DB::commit()` before their respective `CreditNoteItem::create()` loops.
+- **Side effects outside transactions**: the overwhelming majority pattern in this codebase — every line-item creation for Order/Invoice/PurchaseOrder/VendorCredit happens in a model observer's `created()` hook, which runs after the parent's `save()` has already committed (Eloquent doesn't implicitly wrap an observer's subsequent writes in the triggering save's transaction, and none of these observers open their own).
+- **Events dispatched before commit**: not directly observed as a distinct problem — events (`NewInvoiceEvent`, `NewOrderEvent`, etc.) are dispatched from the same observers that also do the (already-uncommitted-transaction) writes, so this is subsumed by the general "no transaction" finding rather than a separate premature-dispatch issue.
+- **Partial records after failure**: reachable, not theoretical, in both confirmed credit-note flows (Order-refund path and direct Credit Note creation) — a mid-loop item-creation failure leaves a committed header with a mutated related-invoice status and zero items.
+- **Nested operations without rollback**: `PurchaseInventoryController` uses `DB::beginTransaction()`/`commit()` but has no matching `catch`+`rollBack()` — an exception thrown after the transaction opens is not explicitly rolled back by the application (Laravel's request-level exception handling will eventually roll back an open transaction at fatal-error teardown, but there is no deliberate, tested safety net doing this on purpose).
+- **Race-prone numbering**: confirmed across the board (see `code-map.md`'s numbering table) — every numbering scheme uses an unlocked read-then-increment pattern; only `invoices.invoice_number` has DB-level uniqueness protection.
+- **Duplicate posting on retries**: not independently load-tested in this pass, but structurally plausible everywhere numbering is race-prone and no idempotency key exists on any of these create endpoints (Order, Invoice, Credit Note, Purchase Order, Purchase Bill, Vendor Credit all take a plain form POST with no dedupe token).
+- **Status updates without associated record creation**: `OrderController::changeStatus()` directly does `Invoice::where('order_id',...)->update(['status'=>'paid'])` as one of several independent steps in the completion cascade — if an earlier step in that same cascade already failed, this status update could still execute depending on exact code ordering (not independently forced-failure-tested in this pass).
+- **Deletes without reversal or dependency checks**: `InvoiceController::destroy()`'s position-guard is present but commented out, so any invoice can currently be hard-deleted regardless of whether it has payments/credit-notes referencing it — no dependency check was found preventing deletion of an invoice that has associated `Payment`/`CreditNotes` rows (which would become orphaned/dangling references).
+
+## Corrections implemented in this Phase 0 pass
+
+Per the mandatory working rules ("implement only narrow, clearly safe...corrections...no production data transformation required...entire operation can be tested"), two corrections were judged safe, backward-compatible, and testable without any data migration:
+
+1. **`CreditNoteController::store()` — moved the `CreditNoteItem` creation loop inside the existing `DB::beginTransaction()`/`commit()` block**, so a mid-loop failure now rolls back the header/invoice-status change instead of leaving a partial, item-less credit note. This does not change any successful-path behavior (the same rows are created in the same order on success) — it only changes failure-path behavior, from "silent partial write" to "clean rollback + surfaced error," which is unambiguously an improvement and matches the documented intent of having a transaction there at all.
+2. **`PublicUrlController.php`'s unauthenticated `Invoice::lastInvoiceNumber()` call now passes the estimate's own `company_id` explicitly** (see `tenant-isolation-audit.md` H1) — a correctness fix for a reachable, confirmed bug, not a behavior change for any currently-working case.
+
+Both are covered by new regression tests (see final report / Step 9). Neither required a database migration or touched existing data.
+
+## Explicitly NOT corrected in this pass (would require broader, riskier changes)
+
+- `OrderController::createCreditNote()`'s equivalent partial-write risk — **not fixed**, because unlike `CreditNoteController::store()`, this method's transaction boundary interacts with a longer, more consequential cascade (`makeOrderInvoice`/`makePayment` calls that happen earlier in the same request) that itself has no transaction; fixing only the credit-note portion in isolation would be a partial, possibly-misleading fix. This is better addressed holistically in a dedicated follow-up that wraps the entire order-completion/refund cascade, not patched piecemeal here.
+- Wrapping Order/Invoice/PurchaseOrder/VendorCredit item creation in a transaction with their header — **not fixed**, because these observers also handle image uploads and other side effects whose interaction with a surrounding transaction (e.g. a file write succeeding while the DB transaction later rolls back) needs deliberate design, not a mechanical wrap. Flagged for Phase 1.
+- Any numbering race-condition fix beyond documenting it — explicitly out of scope for Phase 0 per the task brief itself (numbering fixes were previously identified, in separate planning work, as their own dedicated "Phase A" prerequisite effort, not a Phase-0-bundled patch).
