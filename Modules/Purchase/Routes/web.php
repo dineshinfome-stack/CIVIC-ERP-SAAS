@@ -68,7 +68,13 @@ Route::group(['middleware' => 'auth', 'prefix' => 'account'], function () {
     Route::post('vendor-credits/apply-quick-action', [VendorCreditController::class, 'applyQuickAction'])->name('vendor-credits.apply_quick_action');
     Route::get('vendor-credits/download/{id}', [VendorCreditController::class, 'download'])->name('vendor-credits.download');
     Route::get('vendor-credits/getbiils/{id}', [VendorCreditController::class, 'getBills'])->name('vendor-credits.get_bills');
-    Route::get('vendor-credits/delete-image', [VendorCreditController::class, 'deleteCreditItemImage'])->name('vendor-credits.delete-image');
+    // POST, not GET: this deletes a file + DB row, so it must be a state-changing
+    // request (CSRF-protected via this group's web middleware, which only covers
+    // POST/PUT/PATCH/DELETE) rather than a plain GET link/image tag anyone could
+    // trigger. Per Phase 0 finding C1 review. No first-party view/JS was found
+    // referencing this route by name or a hardcoded path (grepped the whole repo),
+    // so this is not expected to break any existing caller.
+    Route::post('vendor-credits/delete-image', [VendorCreditController::class, 'deleteCreditItemImage'])->name('vendor-credits.delete-image');
     Route::get('vendor-credits/add-bill-item', [VendorCreditController::class, 'addBillItem'])->name('vendor-credits.add_bill_item');
     Route::get('vendor-credits/apply-to-bill/{id}', [VendorCreditController::class, 'applyToBill'])->name('vendor-credits.apply_to_bill');
     Route::get('vendor-credits/create/{id}', [VendorCreditController::class, 'create'])->name('vendor-credits.creates');

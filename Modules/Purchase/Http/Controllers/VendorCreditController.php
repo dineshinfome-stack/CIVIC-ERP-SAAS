@@ -199,8 +199,12 @@ class VendorCreditController extends AccountBaseController
 
         $taxList = array();
 
+        // $this->vendorCredit was already loaded through PurchaseVendorCredit's own
+        // company scoping, so this is already safe - the explicit company_id filter is
+        // defense-in-depth, not a fix for a reachable bug, per Phase 0 finding C1.
         $items = PurchaseVendorItem::whereNotNull('taxes')
             ->where('credit_id', $this->vendorCredit->id)
+            ->where('company_id', company()->id)
             ->get();
 
         $this->paidAmount = $this->vendorCredit->getPaidAmount();
@@ -422,8 +426,12 @@ class VendorCreditController extends AccountBaseController
 
         $taxList = array();
 
+        // $this->proposal was already loaded through PurchaseVendorCredit's own company
+        // scoping, so this is already safe - the explicit company_id filter is
+        // defense-in-depth, not a fix for a reachable bug, per Phase 0 finding C1.
         $items = PurchaseVendorItem::whereNotNull('taxes')
             ->where('credit_id', $this->proposal->id)
+            ->where('company_id', company()->id)
             ->get();
         $this->invoiceSetting = invoice_setting();
 
@@ -494,7 +502,16 @@ class VendorCreditController extends AccountBaseController
 
     public function deleteCreditItemImage(Request $request)
     {
-        $item = PurchaseVendorCreditItemImage::where('vendor_item_id', $request->invoice_item_id)->first();
+        // Scoped via the owning item's company_id, not a bare vendor_item_id lookup:
+        // request()->invoice_item_id is client-supplied and this action deletes a real
+        // file plus its DB row - an unscoped lookup let any authenticated user of any
+        // company delete another company's uploaded file by guessing/enumerating its
+        // vendor_item_id. Per docs/erp/phase-0/tenant-isolation-audit.md finding C1.
+        $item = PurchaseVendorCreditItemImage::where('vendor_item_id', $request->invoice_item_id)
+            ->whereHas('item', function ($query) {
+                $query->where('company_id', company()->id);
+            })
+            ->first();
 
         if ($item) {
             Files::deleteFile($item->hashname, 'vendorCredit-files/' . $item->id . '/');

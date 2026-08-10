@@ -20,6 +20,8 @@ use Modules\Purchase\Events\NewPurchaseBillEvent;
 use Modules\Purchase\Events\NewPurchaseOrderEvent;
 use Modules\Purchase\Events\NewVendorPaymentEvent;
 use Modules\Purchase\Entities\PurchaseVendorCredit;
+use Modules\Purchase\Entities\PurchaseVendorItem;
+use Modules\Purchase\Observers\PurchaseVendorItemObserver;
 use Modules\Purchase\Events\PurchaseInventoryEvent;
 use Modules\Purchase\Entities\PurchaseInventoryFile;
 use Modules\Purchase\Entities\PurchaseVendorContact;
@@ -74,6 +76,7 @@ class EventServiceProvider extends ServiceProvider
         PurchaseVendorContact::class => [PurchaseVendorContactObserver::class],
         PurchaseVendorNote::class => [PurchaseVendorNotesObserver::class],
         PurchaseVendorCredit::class => [PurchaseVendorCreditObserver::class],
+        PurchaseVendorItem::class => [PurchaseVendorItemObserver::class],
         PurchaseStockAdjustmentReason::class => [StockAdjustmentReasonObserver::class],
         PurchaseStockAdjustment::class => [PurchaseStockAdjustmentObserver::class],
         PurchaseInventory::class => [PurchaseInventoryObserver::class],

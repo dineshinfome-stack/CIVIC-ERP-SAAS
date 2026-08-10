@@ -282,7 +282,7 @@ class PublicUrlController extends Controller
         $invoice->note = trim_editor($estimate->note);
         $invoice->status = 'unpaid';
         $invoice->estimate_id = $estimate->id;
-        $invoice->invoice_number = Invoice::lastInvoiceNumber() + 1;
+        $invoice->invoice_number = Invoice::lastInvoiceNumber($company->id) + 1;
         $invoice->save();
 
         /** @phpstan-ignore-next-line */
