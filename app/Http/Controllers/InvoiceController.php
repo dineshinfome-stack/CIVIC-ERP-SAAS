@@ -92,6 +92,13 @@ class InvoiceController extends AccountBaseController
 
         abort_403(!in_array($this->addPermission, ['all', 'added']));
 
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+        // minted fresh every time this create form/modal is rendered - a
+        // browser retry of the SAME submission (double-click, network
+        // retry) carries this same hidden-field value through; reopening
+        // the create form (a new intentional transaction) gets a new one.
+        $this->idempotencyToken = (string) \Illuminate\Support\Str::uuid();
+
         if (request('invoice') != '') {
             $this->invoiceId = request('invoice');
             $this->type = 'invoice';
@@ -288,34 +295,113 @@ class InvoiceController extends AccountBaseController
             }
         }
 
-        $invoice = new Invoice();
-        $invoice->project_id = $request->project_id ?? null;
-        $invoice->client_id = ($request->client_id) ?: null;
-        $invoice->issue_date = companyToYmd($request->issue_date);
-        $invoice->due_date = companyToYmd($request->due_date);
-        $invoice->sub_total = round($request->sub_total, 2);
-        $invoice->discount = round($request->discount_value, 2);
-        $invoice->discount_type = $request->discount_type;
-        $invoice->total = round($request->total, 2);
-        $invoice->due_amount = round($request->total, 2);
-        $invoice->currency_id = $request->currency_id;
-        $invoice->default_currency_id = company()->currency_id;
-        $invoice->exchange_rate = $request->exchange_rate;
-        $invoice->recurring = 'no';
-        $invoice->is_timelog_invoice = $request->invoice_type ? '1' : '0';
-        $invoice->billing_frequency = $request->recurring_payment == 'yes' ? $request->billing_frequency : null;
-        $invoice->billing_interval = $request->recurring_payment == 'yes' ? $request->billing_interval : null;
-        $invoice->billing_cycle = $request->recurring_payment == 'yes' ? $request->billing_cycle : null;
-        $invoice->note = trim_editor($request->note);
-        $invoice->show_shipping_address = $request->show_shipping_address;
-        $invoice->invoice_number = $request->invoice_number;
-        $invoice->company_address_id = $request->company_address_id;
-        $invoice->estimate_id = $request->estimate_id ? $request->estimate_id : null;
-        $invoice->bank_account_id = $request->bank_account_id;
-        $invoice->payment_status = $request->payment_status == null ? '0' : $request->payment_status;
-        $invoice->invoice_payment_id = $request->invoice_payment_id;
-        $this->applyInvoiceReminderSettings($invoice, $request);
-        $invoice->save();
+        // Phase A Task 1: invoice_number was previously trusted directly from
+        // $request->invoice_number with NO computation or validation at all
+        // (worse than the count()/MAX()+1 pattern other document types had) -
+        // the DB's company-scoped unique constraint (invoices.invoice_number,
+        // added in Phase 0) was the only thing standing between this and a
+        // silent duplicate. resolveInvoiceNumber() below applies the same
+        // manual-override-preserving pattern already proven for Order/Credit
+        // Note (docs/erp/phase-a/numbering-design.md), and allocate() + save()
+        // now share one caller-owned transaction with a retry attempt count -
+        // see App\Services\DocumentNumberService's class docblock RETRY
+        // CONTRACT for why the retry boundary belongs here, not inside the
+        // service. Note: App\Observers\InvoiceObserver::creating() re-formats
+        // invoice_number via formatInvoiceNumber() only when it is numeric,
+        // and always derives original_invoice_number from whatever
+        // invoice_number ends up being - resolveInvoiceNumber() returns an
+        // already-formatted (non-numeric) string on the safe-allocation path,
+        // so that observer step is a no-op there; a purely-numeric manual
+        // override still gets re-formatted by the observer exactly as it
+        // already did before this change - not something this fix alters.
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+        // a normal invoice has no natural "source document" to dedupe
+        // against (unlike order/estimate conversion, which lock their own
+        // order_id/estimate_id) - a double-click or network retry of this
+        // form would otherwise create two independent invoices. The
+        // idempotency key is the explicit `idempotency_token` minted by
+        // create() and carried through the form as a hidden field (see
+        // resources/views/invoices/ajax/create.blade.php) - never derived
+        // from the invoice's own content, so two genuinely separate,
+        // intentional invoices with identical amounts/client/date (a
+        // legitimate repeat purchase) are never merged, no matter how
+        // close together in time. The financial-document-creation
+        // transaction itself is unchanged; only its dispatch is wrapped for
+        // idempotency.
+        $invoiceFingerprint = [
+            'client_id' => $request->client_id,
+            'project_id' => $request->project_id,
+            'estimate_id' => $request->estimate_id,
+            'currency_id' => $request->currency_id,
+            'issue_date' => $request->issue_date,
+            'due_date' => $request->due_date,
+            'sub_total' => round((float) $request->sub_total, 2),
+            'total' => round((float) $request->total, 2),
+            'item_name' => $request->item_name,
+            'quantity' => $request->quantity,
+            'cost_per_item' => $request->cost_per_item,
+            'amount' => $request->amount,
+        ];
+        $idempotencyService = app(\App\Services\IdempotencyService::class);
+
+        try {
+            $response = $idempotencyService->handle(
+                company()->id,
+                'invoice.store',
+                $idempotencyService->resolveToken($request),
+                $invoiceFingerprint,
+                function () use ($request) {
+                    $invoice = \Illuminate\Support\Facades\DB::transaction(function () use ($request) {
+                        $invoice = new Invoice();
+                        $invoice->project_id = $request->project_id ?? null;
+                        $invoice->client_id = ($request->client_id) ?: null;
+                        $invoice->issue_date = companyToYmd($request->issue_date);
+                        $invoice->due_date = companyToYmd($request->due_date);
+                        $invoice->sub_total = round($request->sub_total, 2);
+                        $invoice->discount = round($request->discount_value, 2);
+                        $invoice->discount_type = $request->discount_type;
+                        $invoice->total = round($request->total, 2);
+                        $invoice->due_amount = round($request->total, 2);
+                        $invoice->currency_id = $request->currency_id;
+                        $invoice->default_currency_id = company()->currency_id;
+                        $invoice->exchange_rate = $request->exchange_rate;
+                        $invoice->recurring = 'no';
+                        $invoice->is_timelog_invoice = $request->invoice_type ? '1' : '0';
+                        $invoice->billing_frequency = $request->recurring_payment == 'yes' ? $request->billing_frequency : null;
+                        $invoice->billing_interval = $request->recurring_payment == 'yes' ? $request->billing_interval : null;
+                        $invoice->billing_cycle = $request->recurring_payment == 'yes' ? $request->billing_cycle : null;
+                        $invoice->note = trim_editor($request->note);
+                        $invoice->show_shipping_address = $request->show_shipping_address;
+                        $invoice->invoice_number = $this->resolveInvoiceNumber($request->invoice_number);
+                        $invoice->company_address_id = $request->company_address_id;
+                        $invoice->estimate_id = $request->estimate_id ? $request->estimate_id : null;
+                        $invoice->bank_account_id = $request->bank_account_id;
+                        $invoice->payment_status = $request->payment_status == null ? '0' : $request->payment_status;
+                        $invoice->invoice_payment_id = $request->invoice_payment_id;
+                        $this->applyInvoiceReminderSettings($invoice, $request);
+                        $invoice->save();
+
+                        return $invoice;
+                    }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
+
+                    return ['subject_type' => 'invoice', 'subject_id' => $invoice->id];
+                }
+            );
+        } catch (\App\Exceptions\IdempotencyTokenRequiredException $e) {
+            // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md
+            // "Fail closed"): no financial record is created here - this is
+            // thrown before IdempotencyService::handle()'s transaction ever
+            // opens.
+            return Reply::error('A valid idempotency token is required.');
+        } catch (\App\Exceptions\IdempotencyConflictException $e) {
+            // Reachable now that the key is an explicit client-supplied
+            // token, decoupled from the payload: a reused token with
+            // materially different form data (a client bug, or a replayed/
+            // tampered request) lands here rather than silently proceeding.
+            return Reply::error('Duplicate submission detected.');
+        }
+
+        $invoice = Invoice::findOrFail($response['subject_id']);
 
         // To add custom fields data
 
@@ -400,6 +486,31 @@ class InvoiceController extends AccountBaseController
 
 
         return Reply::successWithData(__('messages.recordSaved'), ['redirectUrl' => $redirectUrl, 'invoiceID' => $invoice->id]);
+    }
+
+    /**
+     * Phase A numbering fix (docs/erp/phase-a/numbering-design.md) - see
+     * App\Http\Controllers\OrderController::resolveOrderNumber() for the full
+     * rationale: a genuinely different submitted value is honored as a
+     * deliberate manual override (protected by the existing
+     * invoices.invoice_number company-scoped unique constraint, added in
+     * Phase 0); the common case (nothing submitted, or the client echoed the
+     * on-screen suggestion back) is resolved via the safe, row-locked
+     * allocator.
+     */
+    private function resolveInvoiceNumber(?string $submitted): string
+    {
+        $allocation = app(\App\Services\DocumentNumberService::class)->allocate(
+            $this->company->id,
+            \App\Services\DocumentNumberService::TYPE_INVOICE
+        );
+        $submitted = trim((string) $submitted);
+
+        if ($submitted !== '' && $submitted !== $allocation->formatted) {
+            return $submitted;
+        }
+
+        return $allocation->formatted;
     }
 
     public function committedModal(Request $request)

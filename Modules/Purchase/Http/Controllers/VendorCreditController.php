@@ -154,18 +154,27 @@ class VendorCreditController extends AccountBaseController
             }
         }
 
-        $vendorCredit = new PurchaseVendorCredit();
-        $vendorCredit->vendor_id = $request->vendor_id;
-        $vendorCredit->credit_note_no = $request->credit_note_no;
-        $vendorCredit->credit_date = Carbon::createFromFormat($this->company->date_format, $request->vendor_credit_date)->format('Y-m-d');
-        $vendorCredit->sub_total = $request->sub_total;
-        $vendorCredit->total = $request->total;
-        $vendorCredit->currency_id = $request->currency_id;
-        $vendorCredit->note = trim_editor($request->note);
-        $vendorCredit->discount = round($request->discount_value, 2);
-        $vendorCredit->discount_type = $request->discount_type;
-        $vendorCredit->bill_id = $request->billId;
-        $vendorCredit->save();
+        // Phase A Task 0: allocate() + save() share one caller-owned
+        // transaction with a retry attempt count - see PurchaseOrderController::
+        // store() for the same pattern and App\Services\DocumentNumberService's
+        // class docblock RETRY CONTRACT for why the retry boundary belongs
+        // here, not inside the service.
+        \Illuminate\Support\Facades\DB::transaction(function () use ($request) {
+            $vendorCredit = new PurchaseVendorCredit();
+            $vendorCredit->vendor_id = $request->vendor_id;
+            $vendorCredit->credit_note_no = $this->resolveVendorCreditNumber($request->credit_note_no);
+            $vendorCredit->credit_date = Carbon::createFromFormat($this->company->date_format, $request->vendor_credit_date)->format('Y-m-d');
+            $vendorCredit->sub_total = $request->sub_total;
+            $vendorCredit->total = $request->total;
+            $vendorCredit->currency_id = $request->currency_id;
+            $vendorCredit->note = trim_editor($request->note);
+            $vendorCredit->discount = round($request->discount_value, 2);
+            $vendorCredit->discount_type = $request->discount_type;
+            $vendorCredit->bill_id = $request->billId;
+            $vendorCredit->save();
+
+            return $vendorCredit;
+        }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
 
         $redirectUrl = urldecode($request->redirect_url);
 
@@ -174,6 +183,32 @@ class VendorCreditController extends AccountBaseController
         }
 
         return Reply::redirect($redirectUrl, __('messages.recordSaved'));
+    }
+
+    /**
+     * Phase A numbering fix (docs/erp/phase-a/numbering-design.md) - see
+     * App\Http\Controllers\OrderController::resolveOrderNumber() for the full
+     * rationale. Note: credit_note_no is not what this app actually displays
+     * as "the vendor credit number" (PurchaseVendorCredit::getVendorCreditNumberAttribute()
+     * derives the displayed value from id instead - a pre-existing, separate
+     * inconsistency documented in docs/erp/phase-0/tenant-isolation-audit.md
+     * and not something this numbering-allocation fix changes); this method
+     * only makes credit_note_no itself collision-safe, matching what the
+     * pre-existing code already stored there.
+     */
+    private function resolveVendorCreditNumber(?string $submitted): string
+    {
+        $allocation = app(\App\Services\DocumentNumberService::class)->allocate(
+            $this->company->id,
+            \App\Services\DocumentNumberService::TYPE_VENDOR_CREDIT
+        );
+        $submitted = trim((string) $submitted);
+
+        if ($submitted !== '' && $submitted !== $allocation->formatted) {
+            return $submitted;
+        }
+
+        return $allocation->formatted;
     }
 
     /**
@@ -567,6 +602,11 @@ class VendorCreditController extends AccountBaseController
     public function applyToBill($id)
     {
         $this->pageTitle = __('purchase::app.applyToBill');
+
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+        // see InvoiceController::create()'s matching comment.
+        $this->idempotencyToken = (string) \Illuminate\Support\Str::uuid();
+
         $this->vendorCredit = PurchaseVendorCredit::findOrFail($id);
         $this->nonPaidInvoices = PurchaseBill::select('purchase_bills.*')->where('credit_note', 0)
             ->where(function ($q) {
@@ -588,6 +628,31 @@ class VendorCreditController extends AccountBaseController
         return view('purchase::vendor-credits.create', $this->data);
     }
 
+    /**
+     * Phase A Task 4 item 1 (docs/erp/phase-a/posting-audit.md): this method
+     * previously had no transaction at all - each bill's payment row and
+     * status/due-amount update committed independently, and the credit
+     * note's own status was saved once, last, with nothing to prevent it
+     * being skipped entirely if an earlier bill's save() failed. It also
+     * trusted the client-submitted amounts directly against a
+     * pre-lock read of creditAmountRemaining(), so two concurrent
+     * submissions against the same credit note could both believe the full
+     * balance was available.
+     *
+     * Fixed: one transaction; the credit note row locked first (the
+     * aggregate root - any concurrent application against the SAME credit
+     * note serializes on this lock); every affected bill row locked next, in
+     * ascending id order (deterministic - two concurrent multi-bill
+     * applications can never acquire the same set of bill locks in opposite
+     * orders, so they can't deadlock each other over lock order); available
+     * credit and each bill's due amount recalculated only after all locks
+     * are held, never from the request payload; over-application against
+     * either the credit note's total remaining or any single bill's own due
+     * amount is rejected via InvalidPostingAmountException before any write
+     * happens. VendorCreditPaymentMade dispatch moved to DB::afterCommit() -
+     * see App\Services\DocumentNumberService's class docblock RETRY CONTRACT
+     * for why the retry boundary and side-effect timing matter together.
+     */
     public function applyBillCredit(Request $request, $id)
     {
         $totalCreditAmount = 0.00;
@@ -600,52 +665,149 @@ class VendorCreditController extends AccountBaseController
             return Reply::error(__('messages.pleaseEnterCreditAmount'));
         }
 
-        $creditNote = PurchaseVendorCredit::findOrFail($id);
-        $creditTotalAmount = 0.00;
+        // Deterministic (ascending bill id) lock order - independent of
+        // whatever order the client submitted them in.
+        $submittedInvoices = collect($request->invoices)
+            ->filter(fn ($invoice) => $invoice['value'] !== '0' && !is_null($invoice['value']))
+            ->map(fn ($invoice) => ['invoiceId' => (int) $invoice['invoiceId'], 'value' => (float) $invoice['value']])
+            ->sortBy('invoiceId')
+            ->values();
 
-        if ((float)$request->remainingAmount <= 0) {
-            $creditNote->status = 'closed';
+        $vendorCreditId = (int) $id;
+
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+        // Task 4's row locking and over-application checks stop this
+        // application from ever exceeding what the credit/bills actually
+        // have available, but nothing stopped a VALID application (amounts
+        // that fit within the available balance) from being applied twice
+        // on a resubmission - double-clicking "apply" on a legitimate
+        // 50-against-bill-X application would apply 50 twice, silently
+        // consuming 100 of real credit for one intended application. The
+        // idempotency key is the explicit `idempotency_token` minted by
+        // applyToBill() and carried through the form as a hidden field (see
+        // Modules/Purchase/Resources/views/vendor-credits/ajax/apply_to_bill.blade.php)
+        // - an identical resubmission (double-click, network retry)
+        // resolves to the original result; a genuinely different, later
+        // application (a fresh token - different bills or amounts, or the
+        // same amounts on a separate, deliberate occasion) proceeds
+        // normally, per this task's "do not treat ordinary intentional
+        // repeat purchases as duplicates" rule.
+        $applicationFingerprint = [
+            'vendor_credit_id' => $vendorCreditId,
+            'invoices' => $submittedInvoices->toArray(),
+        ];
+        $idempotencyService = app(\App\Services\IdempotencyService::class);
+
+        try {
+            $response = $idempotencyService->handle(
+                company()->id,
+                'vendor_credit.apply',
+                $idempotencyService->resolveToken($request),
+                $applicationFingerprint,
+                function () use ($submittedInvoices, $vendorCreditId) {
+                    $creditNote = \Illuminate\Support\Facades\DB::transaction(function () use ($submittedInvoices, $vendorCreditId) {
+                        $creditNote = PurchaseVendorCredit::where('id', $vendorCreditId)->lockForUpdate()->firstOrFail();
+
+                        $lockedBills = [];
+
+                        foreach ($submittedInvoices as $invoice) {
+                            $lockedBills[$invoice['invoiceId']] = PurchaseBill::where('id', $invoice['invoiceId'])->lockForUpdate()->firstOrFail();
+                        }
+
+                        $availableCredit = $creditNote->creditAmountRemaining();
+                        $requestedTotal = $submittedInvoices->sum('value');
+
+                        if ($requestedTotal > $availableCredit + 0.01) {
+                            throw new \App\Exceptions\InvalidPostingAmountException(
+                                "vendor credit #{$creditNote->id}",
+                                $requestedTotal,
+                                $availableCredit
+                            );
+                        }
+
+                        $dispatchAfterCommit = [];
+
+                        foreach ($submittedInvoices as $invoice) {
+                            $reqInvoice = $lockedBills[$invoice['invoiceId']];
+                            $value = $invoice['value'];
+
+                            $dueBeforeThisApplication = $reqInvoice->amountDue($creditNote->vendor_id);
+
+                            if ($value > $dueBeforeThisApplication + 0.01) {
+                                throw new \App\Exceptions\InvalidPostingAmountException(
+                                    "purchase bill #{$reqInvoice->id}",
+                                    $value,
+                                    $dueBeforeThisApplication
+                                );
+                            }
+
+                            $payment = new PurchasePaymentBill();
+                            $payment->purchase_bill_id = $reqInvoice->id;
+                            $payment->purchase_vendor_credits_id = $creditNote->id;
+                            $payment->total_paid = $value;
+                            $payment->gateway = 'Credit Note';
+                            $payment->purchase_vendor_id = $creditNote->vendor_id;
+                            $payment->save();
+
+                            // amountPaid()/amountDue() read Eloquent relations
+                            // (paymentBill/purchasePaymentBills), which cache on
+                            // first access - amountDue() was already called above
+                            // (the over-application check), so without this reload
+                            // both methods would return the stale, pre-insert sum
+                            // instead of reflecting the payment row just written.
+                            $reqInvoice->load(['paymentBill', 'purchasePaymentBills']);
+                            $reqInvoice->status = $reqInvoice->total > $reqInvoice->amountPaid() ? 'partially_paid' : 'paid';
+                            $reqInvoice->due_amount = $reqInvoice->amountDue($creditNote->vendor_id);
+                            $reqInvoice->save();
+
+                            $dispatchAfterCommit[] = [
+                                'amount' => $value,
+                                'remaining' => $creditNote->creditAmountRemaining(),
+                            ];
+                        }
+
+                        if ($creditNote->creditAmountRemaining() <= 0) {
+                            $creditNote->status = 'closed';
+                        }
+
+                        $creditNote->save();
+
+                        \Illuminate\Support\Facades\DB::afterCommit(function () use ($creditNote, $dispatchAfterCommit) {
+                            foreach ($dispatchAfterCommit as $dispatch) {
+                                event(new VendorCreditPaymentMade($creditNote, $dispatch['amount'], $dispatch['remaining']));
+                            }
+                        });
+
+                        return $creditNote;
+                    }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
+
+                    return [
+                        'subject_type' => 'vendor_credit',
+                        'subject_id' => $creditNote->id,
+                        'redirect_url' => route('vendor-credits.show', $creditNote->id),
+                    ];
+                }
+            );
+        } catch (\App\Exceptions\InvalidPostingAmountException $e) {
+            return Reply::error($e->getMessage());
+        } catch (\App\Exceptions\IdempotencyTokenRequiredException $e) {
+            return Reply::error('A valid idempotency token is required.');
+        } catch (\App\Exceptions\IdempotencyConflictException $e) {
+            // Reachable now that the key is an explicit client-supplied
+            // token, decoupled from the payload - see
+            // InvoiceController::store()'s matching catch block for why.
+            return Reply::error('Duplicate submission detected.');
         }
 
-        foreach ($request->invoices as $invoice) {
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md
+        // "Permanent financial tombstone"): a replay long after the cached
+        // response body has been pruned still resolves via subject_id
+        // alone (IdempotencyService::handle() reconstructs a minimal
+        // response in that case) - redirect_url is a convenience field, not
+        // part of the permanent identity, so it may be absent.
+        $redirectUrl = $response['redirect_url'] ?? route('vendor-credits.show', $response['subject_id']);
 
-            if ($invoice['value'] !== '0' && !is_null($invoice['value'])) {
-                $creditTotalAmount += (float)$invoice['value'];
-
-                $reqInvoice = PurchaseBill::findOrFail($invoice['invoiceId']);
-                $this->makePayment($id, $invoice['invoiceId'], (float)$invoice['value']);
-
-                if ($reqInvoice->total > $reqInvoice->amountPaid()) {
-                    $reqInvoice->status = 'partially_paid';
-                }
-                else {
-                    $reqInvoice->status = 'paid';
-                }
-
-                $dueAmount = $reqInvoice->amountDue($creditNote->vendor_id);
-                $reqInvoice->due_amount = $dueAmount;
-                $reqInvoice->save();
-
-            }
-        }
-
-        $creditNote->save();
-
-        return Reply::redirect(route('vendor-credits.show', $creditNote->id), __('messages.creditNoteAppliedSuccessfully'));
-    }
-
-    public function makePayment($creditNoteId, $invoiceId, $amount)
-    {
-        $creditNote = PurchaseVendorCredit::findOrFail($creditNoteId);
-        $payment = new PurchasePaymentBill();
-        $payment->purchase_bill_id = $invoiceId;
-        $payment->purchase_vendor_credits_id = $creditNoteId;
-        $payment->total_paid = $amount;
-        $payment->gateway = 'Credit Note';
-        $payment->purchase_vendor_id = $creditNote->vendor_id;
-        $payment->save();
-        $remainingAmount = $creditNote->creditAmountRemaining();
-        event(new VendorCreditPaymentMade($creditNote, $amount, $remainingAmount));
+        return Reply::redirect($redirectUrl, __('messages.creditNoteAppliedSuccessfully'));
     }
 
 }

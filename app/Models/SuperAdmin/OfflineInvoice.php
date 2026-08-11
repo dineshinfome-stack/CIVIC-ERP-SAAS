@@ -6,7 +6,6 @@ use App\Models\Company;
 use App\Scopes\CompanyScope;
 use App\Models\OfflinePaymentMethod;
 use App\Models\BaseModel;
-use App\Observers\SuperAdmin\OfflineInvoiceObserver;
 
 /**
  * App\Models\SuperAdmin\OfflineInvoice
@@ -61,9 +60,12 @@ class OfflineInvoice extends BaseModel
 
     protected static function boot()
     {
-        parent::booted();
-
-        static::observe(OfflineInvoiceObserver::class);
+        // Was parent::booted() (typo) instead of parent::boot() - an
+        // independently real bug (skipped Eloquent's bootTraits() chain),
+        // fixed here, but NOT the cause of the migrate:fresh failure - see
+        // docs/erp/phase-a/migration-repair.md for the confirmed root cause
+        // and why static::observe(self) was removed from this method below.
+        parent::boot();
 
         static::addGlobalScope(new CompanyScope);
     }

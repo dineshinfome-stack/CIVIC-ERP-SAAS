@@ -8,6 +8,7 @@ use Illuminate\Session\TokenMismatchException;
 use Illuminate\Support\Facades\App;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Routing\Exceptions\InvalidSignatureException;
+use App\Exceptions\GatewayPaymentConflictException;
 use Throwable;
 
 class Handler extends ExceptionHandler
@@ -56,6 +57,22 @@ class Handler extends ExceptionHandler
 
         $this->renderable(function (InvalidSignatureException $e) {
             return response()->view('errors.link-expired', [], 403);
+        });
+
+        // Phase A Task 5 remediation, item 4 (docs/erp/phase-a/
+        // idempotency-design.md "Gateway replay conflict"): a single,
+        // generic, safe failure response shared by every gateway callback
+        // controller (Stripe, PayPal, Square, Razorpay, Paystack, Mollie,
+        // Flutterwave, Authorize.Net, Payfast) - MakePaymentTrait::
+        // makePayment() already logged the specific conflict details as a
+        // security-relevant warning before throwing; this response is
+        // deliberately generic (no internal field names/values) since a
+        // conflicting replay may be a tampering attempt, not just a bug.
+        $this->renderable(function (GatewayPaymentConflictException $e) {
+            return response()->json([
+                'status' => 'fail',
+                'message' => 'Unable to process this payment notification.',
+            ], 409);
         });
     }
 

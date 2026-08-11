@@ -128,29 +128,79 @@ class AutoCreateRecurringInvoices extends Command
         $diff = $recurring->issue_date->diffInDays($recurring->due_date);
         $dueDate = now()->addDays($diff)->format('Y-m-d');
 
-        $invoice = new Invoice();
-        $invoice->invoice_recurring_id = $recurring->id;
-        $invoice->company_id = $recurring->company_id;
-        $invoice->project_id = $recurring->project_id ?? null;
-        $invoice->client_id = $recurring->client_id ?: null;
-        $invoice->invoice_number = Invoice::lastInvoiceNumber($recurring->company_id) + 1;
-        $invoice->issue_date = $invoiceDate->format('Y-m-d');
-        $invoice->due_date = $dueDate;
-        $invoice->sub_total = round($recurring->sub_total, 2);
+        // Phase A Task 1: this already correctly passed $recurring->company_id
+        // to lastInvoiceNumber() (the one call site that did before this
+        // phase) - still had no row locking or transaction, so it could still
+        // race against a manual immediate-invoice generation
+        // (RecurringInvoiceController::store()) for the same recurring
+        // profile. allocate()+save() now share one caller-owned,
+        // retry-attempted transaction - see App\Services\DocumentNumberService's
+        // class docblock RETRY CONTRACT.
+        //
+        // Phase A Task 5 (docs/erp/phase-a/idempotency-design.md): locks the
+        // RecurringInvoice row first and checks for an already-existing
+        // invoice for this exact occurrence (company_id, invoice_recurring_id,
+        // issue_date) before creating one - closes the race against
+        // RecurringInvoiceController::store()'s "generate now" immediate
+        // invoice, a second concurrent scheduler worker, or this same
+        // command retried - see that controller's matching comment for the
+        // full rationale. The invoices_recurring_occurrence_unique
+        // constraint is the DB-enforced backstop.
+        $issueDateIso = $invoiceDate->format('Y-m-d');
 
-        $invoice->discount = $recurring->discount;
-        $invoice->discount_type = $recurring->discount_type;
-        $invoice->total = round($recurring->total, 2);
-        $invoice->due_amount = round($recurring->total, 2);
-        $invoice->currency_id = $recurring->currency_id;
-        $invoice->note = $recurring->note;
-        $invoice->show_shipping_address = $recurring->show_shipping_address;
-        $invoice->send_status = 1;
-        $invoice->company_address_id = $defaultAddress->id;
-        $invoice->bank_account_id = $recurring->bank_account_id;
-        $invoice->created_at = now()->timezone($recurring->company->timezone);
-        $invoice->updated_at = now()->timezone($recurring->company->timezone);
-        $invoice->save();
+        $invoice = \Illuminate\Support\Facades\DB::transaction(function () use ($recurring, $invoiceDate, $dueDate, $defaultAddress, $issueDateIso) {
+            RecurringInvoice::where('id', $recurring->id)->lockForUpdate()->first();
+
+            $existing = Invoice::withoutGlobalScopes()
+                ->where('company_id', $recurring->company_id)
+                ->where('invoice_recurring_id', $recurring->id)
+                ->where('issue_date', $issueDateIso)
+                ->first();
+
+            if ($existing) {
+                return $existing;
+            }
+
+            $invoice = new Invoice();
+            $invoice->invoice_recurring_id = $recurring->id;
+            $invoice->company_id = $recurring->company_id;
+            $invoice->project_id = $recurring->project_id ?? null;
+            $invoice->client_id = $recurring->client_id ?: null;
+
+            $allocation = app(\App\Services\DocumentNumberService::class)->allocate(
+                $recurring->company_id,
+                \App\Services\DocumentNumberService::TYPE_INVOICE
+            );
+            $invoice->invoice_number = $allocation->formatted;
+            $invoice->issue_date = $issueDateIso;
+            $invoice->due_date = $dueDate;
+            $invoice->sub_total = round($recurring->sub_total, 2);
+
+            $invoice->discount = $recurring->discount;
+            $invoice->discount_type = $recurring->discount_type;
+            $invoice->total = round($recurring->total, 2);
+            $invoice->due_amount = round($recurring->total, 2);
+            $invoice->currency_id = $recurring->currency_id;
+            $invoice->note = $recurring->note;
+            $invoice->show_shipping_address = $recurring->show_shipping_address;
+            $invoice->send_status = 1;
+            $invoice->company_address_id = $defaultAddress->id;
+            $invoice->bank_account_id = $recurring->bank_account_id;
+            $invoice->created_at = now()->timezone($recurring->company->timezone);
+            $invoice->updated_at = now()->timezone($recurring->company->timezone);
+            $invoice->save();
+
+            return $invoice;
+        }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
+
+        if (!$invoice->wasRecentlyCreated) {
+            // Resolved to an already-existing invoice for this occurrence -
+            // items, notification, search log, and auto-pay were already
+            // handled the first time this occurrence was generated; running
+            // them again would duplicate those side effects even though no
+            // second invoice was created.
+            return;
+        }
 
         if ($invoice->show_shipping_address) {
             if ($invoice->project_id != null && $invoice->project_id != '') {

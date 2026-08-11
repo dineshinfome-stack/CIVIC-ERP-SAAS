@@ -28,7 +28,17 @@ class PurchaseVendorPaymentObserver
     public function created(PurchaseVendorPayment $payment)
     {
         if (!isRunningInConsoleOrSeeding()) {
-            event(new NewVendorPaymentEvent($payment));
+            // Phase A Task 4 item 3/5 (docs/erp/phase-a/posting-audit.md):
+            // was a synchronous event() call before the bank-transaction
+            // writes below and before PurchaseVendorPaymentController::
+            // store()'s own subsequent expense/bill/vendor-credit writes -
+            // all now inside one retryable transaction (Task 4 item 3), so a
+            // deadlock-triggered retry could have fired this notification
+            // more than once. DB::afterCommit() defers it to fire exactly
+            // once, only after that whole transaction actually commits.
+            \Illuminate\Support\Facades\DB::afterCommit(function () use ($payment) {
+                event(new NewVendorPaymentEvent($payment));
+            });
 
             $amounts = array_combine(request()->bill_id, request()->amount_paid_per);
 

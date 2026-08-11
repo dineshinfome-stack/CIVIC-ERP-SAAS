@@ -499,6 +499,12 @@ use App\Models\SuperAdmin\SupportTicket;
 use App\Observers\SuperAdmin\PackageUpdateNotifyObserver;
 use App\Observers\SuperAdmin\SupportTicketObserver;
 use App\Events\SuperAdmin\PackageUpdateNotifyEvent;
+use App\Models\SuperAdmin\OfflineInvoice;
+use App\Observers\SuperAdmin\OfflineInvoiceObserver;
+use App\Models\SuperAdmin\ClientPayment;
+use App\Observers\SuperAdmin\InvoicePaymentReceivedObserver;
+use App\Models\SuperAdmin\SupportTicketReply;
+use App\Observers\SuperAdmin\SupportTicketReplyObserver;
 
 class EventServiceProvider extends ServiceProvider
 {
@@ -763,6 +769,24 @@ class EventServiceProvider extends ServiceProvider
 
         PackageUpdateNotify::class => [PackageUpdateNotifyObserver::class],
         SupportTicket::class => [SupportTicketObserver::class],
+
+        // Phase A migration-repair fix (docs/erp/phase-a/migration-repair.md):
+        // these three previously self-registered via static::observe() inside
+        // their own overridden boot() method, which recursively re-triggers
+        // Model::bootIfNotBooted() for the same class while it is still mid-
+        // boot (Illuminate\Database\Eloquent\Concerns\HasEvents::observe()
+        // does `$instance = new static;` to register the observer) - Laravel's
+        // own re-entrant-boot guard then throws a LogicException on this
+        // model's very first construction in any process. Confirmed
+        // reproducible for ClientPayment in complete isolation, unrelated to
+        // this migration or to OfflineInvoice specifically. Registering here
+        // instead - the same mechanism every other observer in this array
+        // already uses - avoids the recursion entirely, since these models
+        // are never constructing an instance of themselves during their own
+        // boot cycle.
+        OfflineInvoice::class => [OfflineInvoiceObserver::class],
+        ClientPayment::class => [InvoicePaymentReceivedObserver::class],
+        SupportTicketReply::class => [SupportTicketReplyObserver::class],
     ];
 
 }

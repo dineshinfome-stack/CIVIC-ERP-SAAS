@@ -60,6 +60,11 @@ class PurchaseVendorPaymentController extends AccountBaseController
     {
         $addPermission = user()->permission('add_vendor_payment');
         abort_403(!in_array($addPermission, ['all', 'added']));
+
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+        // see InvoiceController::create()'s matching comment.
+        $this->idempotencyToken = (string) \Illuminate\Support\Str::uuid();
+
         $this->pageTitle = __('purchase::modules.vendorPayment.addPayment');
         $this->vendors = PurchaseVendor::all();
         $this->bills = PurchaseBill::all();
@@ -89,6 +94,17 @@ class PurchaseVendorPaymentController extends AccountBaseController
      * @param Request $request
      * @return Renderable
      */
+    /**
+     * Phase A Task 4 item 3 (docs/erp/phase-a/posting-audit.md): previously
+     * five independent, unwrapped writes (payment header, expense, one
+     * PurchasePaymentBill + bill status/due per bill, excess-payment vendor
+     * credit) with no shared atomicity - a failure partway through left the
+     * payment header and expense committed with an inconsistent or missing
+     * set of bill allocations. Fixed: one transaction, affected bills locked
+     * in deterministic (ascending id) order, allocations validated against
+     * both the payment's own received amount and each bill's own
+     * recalculated (post-lock) outstanding due before anything is written.
+     */
     public function store(StoreRequest $request)
     {
         $redirectUrl = urldecode($request->redirect_url);
@@ -97,81 +113,175 @@ class PurchaseVendorPaymentController extends AccountBaseController
             $redirectUrl = route('vendor-payments.index');
         }
 
-        $payment = new PurchaseVendorPayment();
-        $payment->purchase_vendor_id = $request->vendor_id;
-        $payment->payment_date = $request->payment_date == null ? $request->payment_date : Carbon::createFromFormat($this->company->date_format, $request->payment_date)->format('Y-m-d');
-        $payment->bank_account_id = $request->bank_account_id;
-        $payment->received_payment = round($request->payment_made, 2);
-        $payment->excess_payment = round($request->excess, 2);
-        $payment->internal_note = $request->internal_note;
-        $payment->notify_vendor = $request->notify_vendor ?? 0;
-        $payment->save();
-        $amounts = array_combine($request->bill_id, $request->amount_paid_per);
+        // Deterministic (ascending bill id) lock order - independent of
+        // whatever order the client submitted bill_id/amount_paid_per in.
+        $amounts = array_combine(array_map('intval', $request->bill_id), $request->amount_paid_per);
+        ksort($amounts, SORT_NUMERIC);
 
-        $this->vendors = PurchaseVendor::where('id',$request->vendor_id)->first();
-        $billNumber =PurchaseBill::where('purchase_vendor_id',$request->vendor_id);
-        $countBill = count($request->bill_id);
-        if ($countBill > 1) {
-            $billNumber = $billNumber->pluck('purchase_bill_number')->toArray();
-        }
-        else{
-            $billNumber = $billNumber->whereIn('id',$request->bill_id)->pluck('purchase_bill_number')->toArray();
-        }
-        $prefix =PurchaseSetting::first();
-        $prefixBill = array_map(fn($item) => $prefix->bill_prefix .'#'. $item, $billNumber);
-        $prefixBill = implode(",", $prefixBill);
-        $expenses =new Expense();
-        $expenses->item_name = __('purchase::app.purchaseOrder.paymentToVendor');
-        $expenses->purchase_date = $request->payment_date == null ? $request->payment_date : Carbon::createFromFormat($this->company->date_format, $request->payment_date)->format('Y-m-d');
-        $expenses->price = round($request->payment_made, 2);
-        $expenses->user_id = user()->id;
-        $expenses->company_id = company()->id;
-        $expenses->description = $prefixBill. '  ' . '  ,'. 'Excess Payment'. ' = ' .round($request->excess, 2);
-        $expenses->currency_id = $this->vendors->currency_id;
-        $expenses->purchase_from = $this->vendors->primary_name;
-        $expenses->save();
+        $paymentAmount = round((float) $request->payment_made, 2);
+        $excessPayment = round((float) $request->excess, 2);
 
-        foreach ($amounts as $key => $amt) {
-            $bill = PurchaseBill::with('order', 'order.items')->where('id', $key)->first();
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+        // a vendor payment has no natural source document to dedupe against
+        // (unlike order/estimate conversion) - a double-click or network
+        // retry of this form would otherwise record the same real-world
+        // payment twice. The idempotency key is the explicit
+        // `idempotency_token` minted by create() and carried through the
+        // form as a hidden field (see
+        // Modules/Purchase/Resources/views/vendor-payments/ajax/create.blade.php)
+        // - an identical resubmission resolves to the original result; a
+        // genuinely different, separately-tokened payment (a different
+        // date, amount, or bill set - or the very same amounts recorded on
+        // a separate, deliberate occasion) proceeds independently.
+        $paymentFingerprint = [
+            'vendor_id' => $request->vendor_id,
+            'payment_date' => $request->payment_date,
+            'bank_account_id' => $request->bank_account_id,
+            'payment_made' => $paymentAmount,
+            'excess' => $excessPayment,
+            'amounts' => $amounts,
+        ];
+        $idempotencyService = app(\App\Services\IdempotencyService::class);
 
-            $totalPaid = PurchasePaymentBill::where('purchase_bill_id', $bill->id)->sum('total_paid');
-            $item = new PurchasePaymentBill();
-            $item->purchase_bill_id = $key;
-            $item->total_paid = $amt;
-            $item->purchase_vendor_id = $request->vendor_id;
-            $item->purchase_vendor_payment_id = $payment->id;
-            $item->save();
+        try {
+            $response = $idempotencyService->handle(
+                company()->id,
+                'vendor_payment.store',
+                $idempotencyService->resolveToken($request),
+                $paymentFingerprint,
+                function () use ($request, $amounts, $paymentAmount, $excessPayment) {
+            $payment = \Illuminate\Support\Facades\DB::transaction(function () use ($request, $amounts, $paymentAmount, $excessPayment) {
+                $payment = new PurchaseVendorPayment();
+                $payment->purchase_vendor_id = $request->vendor_id;
+                $payment->payment_date = $request->payment_date == null ? $request->payment_date : Carbon::createFromFormat($this->company->date_format, $request->payment_date)->format('Y-m-d');
+                $payment->bank_account_id = $request->bank_account_id;
+                $payment->received_payment = $paymentAmount;
+                $payment->excess_payment = $excessPayment;
+                $payment->internal_note = $request->internal_note;
+                $payment->notify_vendor = $request->notify_vendor ?? 0;
+                $payment->save();
 
-            if ((float)($totalPaid + $amt) >= (float)$bill->total) {
-                $bill->status = 'paid';
-            }
-            elseif ($totalPaid + $amt == 0) {
-                $bill->status = 'open';
-            }
-            else {
-                $bill->status = 'partially_paid';
-            }
+                // Lock every affected bill row before recalculating or
+                // writing anything against it.
+                $lockedBills = [];
 
-            $bill->save();
-        }
+                foreach ($amounts as $billId => $amt) {
+                    $lockedBills[$billId] = PurchaseBill::where('id', $billId)->lockForUpdate()->firstOrFail();
+                }
 
-        if ($payment->excess_payment > 0) {
-            $vendorCredit = new PurchaseVendorCredit();
+                // Recalculated AFTER locks are held: the sum of what this
+                // payment allocates to bills, plus whatever is set aside as
+                // excess (vendor credit), may never exceed what was actually
+                // received.
+                $requestedTotal = array_sum($amounts);
 
-            if (!is_null($vendorCredit->latest()->first())) {
-                $CreditNoteNo = $vendorCredit->latest()->first()->credit_note_no + 1;
-            }
-            else {
-                $CreditNoteNo = 1;
-            }
+                if ($requestedTotal + $excessPayment > $paymentAmount + 0.01) {
+                    throw new \App\Exceptions\InvalidPostingAmountException(
+                        'vendor payment #' . ($request->vendor_id ?? '?') . ' received amount',
+                        $requestedTotal + $excessPayment,
+                        $paymentAmount
+                    );
+                }
 
-            $vendorCredit->payment_id = $payment->id;
-            $vendorCredit->vendor_id = $payment->purchase_vendor_id;
-            $vendorCredit->credit_note_no = $CreditNoteNo;
-            $vendorCredit->credit_date = $payment->payment_date;
-            $vendorCredit->total = $payment->excess_payment;
-            $vendorCredit->currency_id = $payment->vendor->currency_id;
-            $vendorCredit->save();
+                foreach ($amounts as $billId => $amt) {
+                    $bill = $lockedBills[$billId];
+                    $dueBeforeThisAllocation = $bill->amountDue($request->vendor_id);
+
+                    if ($amt > $dueBeforeThisAllocation + 0.01) {
+                        throw new \App\Exceptions\InvalidPostingAmountException(
+                            "purchase bill #{$bill->id}",
+                            $amt,
+                            $dueBeforeThisAllocation
+                        );
+                    }
+                }
+
+                $vendor = PurchaseVendor::where('id', $request->vendor_id)->first();
+                $billNumber = PurchaseBill::where('purchase_vendor_id', $request->vendor_id);
+                $countBill = count($request->bill_id);
+
+                if ($countBill > 1) {
+                    $billNumber = $billNumber->pluck('purchase_bill_number')->toArray();
+                }
+                else {
+                    $billNumber = $billNumber->whereIn('id', $request->bill_id)->pluck('purchase_bill_number')->toArray();
+                }
+
+                $prefix = PurchaseSetting::first();
+                $prefixBill = array_map(fn ($item) => $prefix->bill_prefix . '#' . $item, $billNumber);
+                $prefixBill = implode(',', $prefixBill);
+
+                $expenses = new Expense();
+                $expenses->item_name = __('purchase::app.purchaseOrder.paymentToVendor');
+                $expenses->purchase_date = $request->payment_date == null ? $request->payment_date : Carbon::createFromFormat($this->company->date_format, $request->payment_date)->format('Y-m-d');
+                $expenses->price = $paymentAmount;
+                $expenses->user_id = user()->id;
+                $expenses->company_id = company()->id;
+                $expenses->description = $prefixBill . '  ' . '  ,' . 'Excess Payment' . ' = ' . $excessPayment;
+                $expenses->currency_id = $vendor->currency_id;
+                $expenses->purchase_from = $vendor->primary_name;
+                $expenses->save();
+
+                foreach ($amounts as $billId => $amt) {
+                    $bill = $lockedBills[$billId];
+
+                    // Raw query, not a cached Eloquent relation - reflects
+                    // the row this same loop iteration is about to insert
+                    // for every OTHER bill too, and is safe against the
+                    // relation-caching pitfall found and fixed in Task 4
+                    // item 1 (PurchaseBill::amountPaid()/amountDue() cache
+                    // their relations on first access).
+                    $totalPaid = PurchasePaymentBill::where('purchase_bill_id', $bill->id)->sum('total_paid');
+
+                    $item = new PurchasePaymentBill();
+                    $item->purchase_bill_id = $billId;
+                    $item->total_paid = $amt;
+                    $item->purchase_vendor_id = $request->vendor_id;
+                    $item->purchase_vendor_payment_id = $payment->id;
+                    $item->save();
+
+                    if ((float) ($totalPaid + $amt) >= (float) $bill->total) {
+                        $bill->status = 'paid';
+                    } elseif ($totalPaid + $amt == 0) {
+                        $bill->status = 'open';
+                    } else {
+                        $bill->status = 'partially_paid';
+                    }
+
+                    $bill->save();
+                }
+
+                if ($payment->excess_payment > 0) {
+                    $vendorCredit = new PurchaseVendorCredit();
+                    $creditNoteAllocation = app(\App\Services\DocumentNumberService::class)->allocate(
+                        $this->company->id,
+                        \App\Services\DocumentNumberService::TYPE_VENDOR_CREDIT
+                    );
+
+                    $vendorCredit->payment_id = $payment->id;
+                    $vendorCredit->vendor_id = $payment->purchase_vendor_id;
+                    $vendorCredit->credit_note_no = $creditNoteAllocation->formatted;
+                    $vendorCredit->credit_date = $payment->payment_date;
+                    $vendorCredit->total = $payment->excess_payment;
+                    $vendorCredit->currency_id = $payment->vendor->currency_id;
+                    $vendorCredit->save();
+                }
+
+                        return $payment;
+                    }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
+
+                    return ['subject_type' => 'vendor_payment', 'subject_id' => $payment->id];
+                }
+            );
+        } catch (\App\Exceptions\InvalidPostingAmountException $e) {
+            return Reply::error($e->getMessage());
+        } catch (\App\Exceptions\IdempotencyTokenRequiredException $e) {
+            return Reply::error('A valid idempotency token is required.');
+        } catch (\App\Exceptions\IdempotencyConflictException $e) {
+            // Reachable now that the key is an explicit client-supplied
+            // token, decoupled from the payload - see
+            // InvoiceController::store()'s matching catch block for why.
+            return Reply::error('Duplicate submission detected.');
         }
 
         return Reply::successWithData(__('messages.recordSaved'), ['redirectUrl' => $redirectUrl]);

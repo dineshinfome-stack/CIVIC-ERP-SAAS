@@ -8,6 +8,7 @@
     <hr class="m-0 border-top-grey">
     <!-- FORM START -->
     <x-form class="c-inv-form" id="saveInvoiceForm">
+        <input type="hidden" name="idempotency_token" value="{{ $idempotencyToken ?? '' }}">
         <input type="hidden" name="invoice_id" value="{{ $invoiceId }}">
 
         <!-- INVOICE NUMBER, DATE, DUE DATE, FREQUENCY START -->

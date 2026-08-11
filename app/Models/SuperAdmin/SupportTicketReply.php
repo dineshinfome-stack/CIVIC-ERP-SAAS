@@ -6,7 +6,6 @@ use App\Models\User;
 use App\Scopes\CompanyScope;
 use App\Models\BaseModel;
 use Illuminate\Database\Eloquent\SoftDeletes;
-use App\Observers\SuperAdmin\SupportTicketReplyObserver;
 
 /**
  * App\Models\SuperAdmin\SupportTicketReply
@@ -45,13 +44,6 @@ class SupportTicketReply extends BaseModel
     protected $dates = ['deleted_at'];
 
     protected $casts = ['deleted_at'];
-
-    protected static function boot()
-    {
-        parent::booted();
-
-        static::observe(SupportTicketReplyObserver::class);
-    }
 
     public function user()
     {

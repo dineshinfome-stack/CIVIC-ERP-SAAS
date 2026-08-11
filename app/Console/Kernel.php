@@ -140,7 +140,16 @@ class Kernel extends ConsoleKernel
         $schedule->command('projects-update-deadline-progress')->dailyAt('01:00');
         $schedule->command('send-project-reminder')->dailyAt('01:10');
         $schedule->command('send-auto-task-reminder')->dailyAt('01:20');
-        $schedule->command('recurring-invoice-create')->dailyAt('01:30');
+        // Phase A Task 5 (docs/erp/phase-a/idempotency-design.md):
+        // withoutOverlapping() is a secondary, efficiency-only guard (a
+        // cache lock, per this task's own "do not rely on ... cache alone"
+        // rule) that stops two scheduler workers from doing duplicate work
+        // concurrently - the actual safety guarantee against a duplicate
+        // occurrence being invoiced is the invoices_recurring_occurrence_unique
+        // DB constraint plus the RecurringInvoice row lock in
+        // AutoCreateRecurringInvoices::invoiceCreate(), which hold even if
+        // this cache lock is unavailable or expires mid-run.
+        $schedule->command('recurring-invoice-create')->dailyAt('01:30')->withoutOverlapping();
         $schedule->command('recurring-expenses-create')->dailyAt('01:40');
         $schedule->command('send-invoice-reminder')->hourly();
         $schedule->command('delete-seen-notification')->dailyAt('02:10');
@@ -148,6 +157,29 @@ class Kernel extends ConsoleKernel
         $schedule->command('send-daily-timelog-report')->dailyAt('02:30');
         // $schedule->command('app:leaves-quota-renew')->dailyAt('02:30');
         $schedule->command('log:clean --keep-last')->dailyAt('02:40');
+        // Phase A Task 5 remediation (docs/erp/phase-a/
+        // idempotency-design.md "Lifecycle"/"Permanent financial
+        // tombstone"): clears expired cached response bodies (never the
+        // completed row/tombstone itself) and recovers any abandoned
+        // 'processing' rows - see PruneIdempotencyKeys' own docblock for
+        // why a 'processing' row can only ever be abandoned by a genuinely
+        // abnormal event, never by normal request handling.
+        $schedule->command('idempotency:prune')->dailyAt('03:10');
+        // Outbox-recovery correction (docs/erp/phase-a/outbox-recovery.md):
+        // finds external_operations rows whose queue job was never
+        // persisted (process died after the owning transaction committed,
+        // before the ->afterCommit() dispatch actually ran) or whose job has
+        // since failed, and safely re-dispatches them. Every 5 minutes -
+        // frequent enough that an orphaned operation is never stuck for
+        // long, but comfortably coarser than the command's own 2-minute
+        // creation grace period and 5-minute minimum backoff step, so a
+        // normal run is never racing its own very-recently-created rows.
+        // Concurrency safety is the command's own database-backed claim
+        // (see its docblock) - withoutOverlapping() is NOT relied on for
+        // that; it is added here only as a resource-usage courtesy so two
+        // scheduler ticks 5 minutes apart don't pile up if one run happens
+        // to take unusually long, not as the correctness mechanism.
+        $schedule->command('external-operations:recover')->everyFiveMinutes()->withoutOverlapping();
         $schedule->command('inactive-employee')->dailyAt('02:50');
         // $schedule->command('daily-schedule-reminder')->daily();
         $schedule->command('send-employee-document-expiry-alert')->dailyAt('01:00');

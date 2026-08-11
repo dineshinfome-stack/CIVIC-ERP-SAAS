@@ -3,7 +3,6 @@
 namespace App\Models\SuperAdmin;
 
 use App\Models\Invoice;
-use App\Observers\SuperAdmin\InvoicePaymentReceivedObserver;
 use App\Models\BaseModel;
 
 class ClientPayment extends BaseModel
@@ -16,12 +15,6 @@ class ClientPayment extends BaseModel
     protected $casts = [
         'paid_on' => 'datetime',
     ];
-
-    protected static function boot()
-    {
-        parent::booted();
-        static::observe(InvoicePaymentReceivedObserver::class);
-    }
 
     public function invoice()
     {

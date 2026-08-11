@@ -64,6 +64,11 @@ class PurchaseBillController extends AccountBaseController
     public function create()
     {
         $this->pageTitle = __('purchase::app.menu.createBill');
+
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+        // see InvoiceController::create()'s matching comment.
+        $this->idempotencyToken = (string) \Illuminate\Support\Str::uuid();
+
         $this->lastBill = PurchaseBill::lastPurchaseBillNumber() + 1;
         $this->purchaseSetting = PurchaseSetting::first();
         $this->zero = '';
@@ -107,22 +112,94 @@ class PurchaseBillController extends AccountBaseController
      */
     public function store(StoreBill $request)
     {
-        $bill = new PurchaseBill();
-        $bill->purchase_bill_number = $request->bill_number;
-        $bill->purchase_vendor_id = $request->vendor_id;
-        $bill->bill_date = Carbon::createFromFormat($this->company->date_format, $request->issue_date)->format('Y-m-d');
-        $bill->purchase_order_id = $request->purchase_order_id;
-        $bill->discount = $request->discount_value;
-        $bill->sub_total = $request->sub_total;
-        $bill->total = $request->total;
-        $bill->discount_type = $request->discount_type;
-        $bill->status = $request->type;
-        $bill->note = $request->note;
-        $bill->save();
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+        // a purchase bill has no strict 1:1 source document to dedupe
+        // against - the roadmap requires partial/multiple billing against
+        // one PO, so purchase_bills.(company_id, purchase_order_id) is a
+        // plain, non-unique index now (see the 2026_08_11_120001
+        // migration), not a uniqueness guarantee. StoreBill's own
+        // 'purchase_order_id' => unique:purchase_bills validation rule is
+        // deliberately left as-is for now (the current UI flow is still
+        // one-bill-per-PO until partial-billing UI work is scoped
+        // separately) - what changed here is that the idempotency token
+        // (minted by create(), carried through the form as a hidden field,
+        // see Modules/Purchase/Resources/views/bills/ajax/create.blade.php)
+        // is now the PRIMARY duplicate-submission guard, not a side effect
+        // of a DB constraint that would otherwise have made partial billing
+        // impossible to ever implement.
+        $billFingerprint = [
+            'vendor_id' => $request->vendor_id,
+            'purchase_order_id' => $request->purchase_order_id,
+            'issue_date' => $request->issue_date,
+            'sub_total' => round((float) $request->sub_total, 2),
+            'total' => round((float) $request->total, 2),
+        ];
+        $idempotencyService = app(\App\Services\IdempotencyService::class);
 
+        try {
+            // Phase A Task 0: allocate() + save() share one caller-owned
+            // transaction with a retry attempt count - see PurchaseOrderController::
+            // store() for the same pattern and App\Services\DocumentNumberService's
+            // class docblock RETRY CONTRACT for why the retry boundary belongs
+            // here, not inside the service.
+            $idempotencyService->handle(
+                company()->id,
+                'purchase_bill.store',
+                $idempotencyService->resolveToken($request),
+                $billFingerprint,
+                function () use ($request) {
+                    $bill = \Illuminate\Support\Facades\DB::transaction(function () use ($request) {
+                        $bill = new PurchaseBill();
+                        $bill->purchase_bill_number = $this->resolvePurchaseBillNumber($request->bill_number);
+                        $bill->purchase_vendor_id = $request->vendor_id;
+                        $bill->bill_date = Carbon::createFromFormat($this->company->date_format, $request->issue_date)->format('Y-m-d');
+                        $bill->purchase_order_id = $request->purchase_order_id;
+                        $bill->discount = $request->discount_value;
+                        $bill->sub_total = $request->sub_total;
+                        $bill->total = $request->total;
+                        $bill->discount_type = $request->discount_type;
+                        $bill->status = $request->type;
+                        $bill->note = $request->note;
+                        $bill->save();
+
+                        return $bill;
+                    }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
+
+                    return ['subject_type' => 'purchase_bill', 'subject_id' => $bill->id];
+                }
+            );
+        } catch (\App\Exceptions\IdempotencyTokenRequiredException $e) {
+            return Reply::error('A valid idempotency token is required.');
+        } catch (\App\Exceptions\IdempotencyConflictException $e) {
+            // Reachable now that the key is an explicit client-supplied
+            // token, decoupled from the payload - see
+            // InvoiceController::store()'s matching catch block for why.
+            return Reply::error('Duplicate submission detected.');
+        }
 
         return reply::success(__('messages.recordSaved'));
 
+    }
+
+    /**
+     * Phase A numbering fix (docs/erp/phase-a/numbering-design.md) - see
+     * App\Http\Controllers\OrderController::resolveOrderNumber() for the full
+     * rationale; numeric comparison per
+     * PurchaseOrderController::resolvePurchaseOrderNumber() since
+     * purchase_bill_number is a plain integer column.
+     */
+    private function resolvePurchaseBillNumber($submitted): int
+    {
+        $allocation = app(\App\Services\DocumentNumberService::class)->allocate(
+            $this->company->id,
+            \App\Services\DocumentNumberService::TYPE_PURCHASE_BILL
+        );
+
+        if (is_numeric($submitted) && (int) $submitted > 0 && (int) $submitted !== $allocation->number) {
+            return (int) $submitted;
+        }
+
+        return $allocation->number;
     }
 
     /**

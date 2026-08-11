@@ -18,6 +18,7 @@ use App\Models\Project;
 use App\Models\Tax;
 use App\Models\UnitType;
 use App\Models\User;
+use App\Services\DocumentNumberService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -69,6 +70,10 @@ class CreditNoteController extends AccountBaseController
 
 
         abort_if(!in_array($this->creditNote->status, ['paid', 'partial']), 404);
+
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+        // see InvoiceController::create()'s matching comment.
+        $this->idempotencyToken = (string) \Illuminate\Support\Str::uuid();
 
         $this->lastCreditNote = CreditNotes::count() + 1;
         $this->creditNoteSetting = invoice_setting();
@@ -159,103 +164,205 @@ class CreditNoteController extends AccountBaseController
             }
         }
 
-        DB::beginTransaction();
+        // Phase A Task 0: was DB::beginTransaction()/DB::commit() with no
+        // rollback path on exception and no native deadlock retry. Converted
+        // to the closure form so a genuine deadlock during
+        // resolveCreditNoteNumber()'s nested allocate() call is (a) always
+        // followed by a real rollback (Laravel's transaction() does this
+        // unconditionally on any Throwable) and (b) retried, bounded, by
+        // this transaction itself - the correct owner of the retry boundary
+        // per docs/erp/phase-a/numbering-design.md's RETRY CONTRACT section.
+        // No email/notification/event/job/file/gateway call happens inside
+        // this closure - logSearchEntry() and the redirect stay outside it,
+        // after commit, unchanged from before.
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+        // an invoice legitimately supports multiple partial credit notes
+        // (StoreCreditNotes' old 'invoice_id' => Rule::unique('credit_notes')
+        // rule was a UI-flow artifact, not a real business invariant - it
+        // and the matching credit_notes.(company_id, invoice_id) unique DB
+        // constraint were both removed, see the 2026_08_11_130001
+        // migration). Duplicate-submission protection now comes from the
+        // explicit `idempotency_token` minted by create() and carried
+        // through as a hidden field (resources/views/credit-notes/ajax/
+        // create.blade.php) - an exact resubmission (same token, same
+        // content) resolves to the original credit note; a genuinely
+        // different credit note against the same invoice (a different,
+        // separately-tokened submission) proceeds independently, subject to
+        // the invoice-balance check below.
+        $creditNoteFingerprint = [
+            'invoice_id' => $request->invoice_id,
+            'sub_total' => round((float) $request->sub_total, 2),
+            'total' => round((float) $request->total, 2),
+            'adjustment_amount' => round((float) $request->adjustment_amount, 2),
+        ];
+        $idempotencyService = app(\App\Services\IdempotencyService::class);
 
-        $invoice = Invoice::findOrFail($request->invoice_id);
+        try {
+            $creditNote = $idempotencyService->handle(
+            company()->id,
+            'credit_note.store',
+            $idempotencyService->resolveToken($request),
+            $creditNoteFingerprint,
+            function () use (
+                $request, $items, $unitId, $product, $hsn_sac_code, $itemSummary,
+                $quantity, $cost_per_item, $amountArray, $tax, $invoice_item_image_url
+            ) {
+                $creditNote = DB::transaction(function () use (
+            $request, $items, $unitId, $product, $hsn_sac_code, $itemSummary,
+            $quantity, $cost_per_item, $amountArray, $tax, $invoice_item_image_url
+        ) {
+            // Locked so a concurrent credit-note submission against the
+            // same invoice cannot both pass the balance check below before
+            // either commits.
+            $invoice = Invoice::where('id', $request->invoice_id)->lockForUpdate()->firstOrFail();
 
-        $clientId = null;
+            // Phase A Task 5 remediation: the total credited against an
+            // invoice (across every existing credit note, plus this one)
+            // must never exceed the invoice's own total - computed under
+            // the lock above, never from client-submitted totals alone.
+            $alreadyCredited = CreditNotes::where('invoice_id', $invoice->id)->sum('total');
+            $requestedTotal = round((float) $request->total, 2);
+            $allowableBalance = round((float) $invoice->total, 2);
+            $tolerance = 0.01;
 
-        if ($invoice->client_id) {
-            $clientId = $invoice->client_id;
-        }
-        elseif (!is_null($invoice->project) && $invoice->project->client_id) {
-            $clientId = $invoice->project->client_id;
-        }
-        $creditNote = new CreditNotes();
+            if (round($alreadyCredited + $requestedTotal, 2) > $allowableBalance + $tolerance) {
+                throw new \App\Exceptions\InvalidPostingAmountException(
+                    "invoice #{$invoice->id}'s credit balance",
+                    $requestedTotal,
+                    max($allowableBalance - $alreadyCredited, 0)
+                );
+            }
 
-        $creditNote->project_id = ($invoice->project_id) ? $invoice->project_id : null;
-        $creditNote->client_id = $clientId;
-        $creditNote->cn_number = $request->cn_number;
-        $creditNote->invoice_id = $invoice->id;
-        $creditNote->issue_date = $request->issue_date;
-        $creditNote->due_date = $request->due_date;
-        $creditNote->sub_total = round($request->sub_total, 2);
-        $creditNote->discount = round($request->discount_value, 2);
-        $creditNote->discount_type = $request->discount_type;
-        $creditNote->total = round($request->total, 2);
-        $creditNote->adjustment_amount = round($request->adjustment_amount, 2);
-        $creditNote->currency_id = $request->currency_id;
-        $creditNote->note = trim_editor($request->note);
-        $creditNote->save();
+            $clientId = null;
 
-        if ($invoice) {
+            if ($invoice->client_id) {
+                $clientId = $invoice->client_id;
+            }
+            elseif (!is_null($invoice->project) && $invoice->project->client_id) {
+                $clientId = $invoice->project->client_id;
+            }
+            $creditNote = new CreditNotes();
 
-            $invoice->credit_note = 1;
+            $creditNote->project_id = ($invoice->project_id) ? $invoice->project_id : null;
+            $creditNote->client_id = $clientId;
+            $creditNote->cn_number = $this->resolveCreditNoteNumber($request->cn_number);
+            $creditNote->invoice_id = $invoice->id;
+            $creditNote->issue_date = $request->issue_date;
+            $creditNote->due_date = $request->due_date;
+            $creditNote->sub_total = round($request->sub_total, 2);
+            $creditNote->discount = round($request->discount_value, 2);
+            $creditNote->discount_type = $request->discount_type;
+            $creditNote->total = round($request->total, 2);
+            $creditNote->adjustment_amount = round($request->adjustment_amount, 2);
+            $creditNote->currency_id = $request->currency_id;
+            $creditNote->note = trim_editor($request->note);
+            $creditNote->save();
 
-            if ($invoice->status != 'paid') {
-                $amount = round($invoice->total, 2);
+            if ($invoice) {
 
-                if (round($request->total, 2) > round($invoice->total - $invoice->getPaidAmount(), 2)) {
-                    // create payment for invoice total
-                    if ($invoice->status == 'partial') {
-                        $amount = round($invoice->total - $invoice->getPaidAmount(), 2);
-                    }
+                $invoice->credit_note = 1;
 
-                    $invoice->status = 'paid';
-                }
-                else {
-                    $amount = round($request->total, 2);
-                    $invoice->status = 'partial';
-                    $creditNote->status = 'closed';
+                if ($invoice->status != 'paid') {
+                    $amount = round($invoice->total, 2);
 
-                    if (round($request->total, 2) == round($invoice->total - $invoice->getPaidAmount(), 2)) {
+                    if (round($request->total, 2) > round($invoice->total - $invoice->getPaidAmount(), 2)) {
+                        // create payment for invoice total
                         if ($invoice->status == 'partial') {
                             $amount = round($invoice->total - $invoice->getPaidAmount(), 2);
                         }
 
                         $invoice->status = 'paid';
                     }
+                    else {
+                        $amount = round($request->total, 2);
+                        $invoice->status = 'partial';
+                        $creditNote->status = 'closed';
+
+                        if (round($request->total, 2) == round($invoice->total - $invoice->getPaidAmount(), 2)) {
+                            if ($invoice->status == 'partial') {
+                                $amount = round($invoice->total - $invoice->getPaidAmount(), 2);
+                            }
+
+                            $invoice->status = 'paid';
+                        }
+                    }
                 }
+
+                $invoice->save();
             }
 
-            $invoice->save();
+            foreach ($items as $key => $item) :
+                if (!is_null($item)) {
+                    $creditNoteItem = CreditNoteItem::create([
+                        'credit_note_id' => $creditNote->id,
+                        'item_name' => $item,
+                        'type' => 'item',
+                        'unit_id' => (isset($unitId[$key]) && !is_null($unitId[$key])) ? $unitId[$key] : null,
+                        'product_id' => (isset($product[$key]) && !is_null($product[$key])) ? $product[$key] : null,
+                        'hsn_sac_code' => (isset($hsn_sac_code[$key]) && !is_null($hsn_sac_code[$key])) ? $hsn_sac_code[$key] : null,
+                        'item_summary' => $itemSummary[$key],
+                        'quantity' => $quantity[$key],
+                        'unit_price' => round($cost_per_item[$key], 2),
+                        'amount' => round($amountArray[$key], 2),
+                        'taxes' => ($tax ? (array_key_exists($key, $tax) ? json_encode($tax[$key]) : null) : null)
+                    ]);
+
+                    /* Invoice file save here */
+                    if(isset($invoice_item_image_url[$key])){
+                        CreditNoteItemImage::create(
+                            [
+                                'credit_note_item_id' => $creditNoteItem->id,
+                                'external_link' => isset($invoice_item_image_url[$key]) ? $invoice_item_image_url[$key] : null
+                            ]
+                        );
+                    }
+                }
+
+            endforeach;
+
+            return $creditNote;
+                }, DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
+
+                return ['subject_type' => 'credit_note', 'subject_id' => $creditNote->id];
+            }
+            );
+        } catch (\App\Exceptions\IdempotencyTokenRequiredException $e) {
+            return Reply::error('A valid idempotency token is required.');
+        } catch (\App\Exceptions\IdempotencyConflictException $e) {
+            // Reachable now that the key is an explicit client-supplied
+            // token, decoupled from the payload - see
+            // InvoiceController::store()'s matching catch block for why.
+            return Reply::error('Duplicate submission detected.');
+        } catch (\App\Exceptions\InvalidPostingAmountException $e) {
+            return Reply::error(__('messages.creditNoteExceedsInvoiceBalance'));
         }
 
-        foreach ($items as $key => $item) :
-            if (!is_null($item)) {
-                $creditNoteItem = CreditNoteItem::create([
-                    'credit_note_id' => $creditNote->id,
-                    'item_name' => $item,
-                    'type' => 'item',
-                    'unit_id' => (isset($unitId[$key]) && !is_null($unitId[$key])) ? $unitId[$key] : null,
-                    'product_id' => (isset($product[$key]) && !is_null($product[$key])) ? $product[$key] : null,
-                    'hsn_sac_code' => (isset($hsn_sac_code[$key]) && !is_null($hsn_sac_code[$key])) ? $hsn_sac_code[$key] : null,
-                    'item_summary' => $itemSummary[$key],
-                    'quantity' => $quantity[$key],
-                    'unit_price' => round($cost_per_item[$key], 2),
-                    'amount' => round($amountArray[$key], 2),
-                    'taxes' => ($tax ? (array_key_exists($key, $tax) ? json_encode($tax[$key]) : null) : null)
-                ]);
-
-                /* Invoice file save here */
-                if(isset($invoice_item_image_url[$key])){
-                    CreditNoteItemImage::create(
-                        [
-                            'credit_note_item_id' => $creditNoteItem->id,
-                            'external_link' => isset($invoice_item_image_url[$key]) ? $invoice_item_image_url[$key] : null
-                        ]
-                    );
-                }
-            }
-
-        endforeach;
-
-        DB::commit();
+        $creditNote = CreditNotes::findOrFail($creditNote['subject_id']);
 
         // Log search
         $this->logSearchEntry($creditNote->id, $creditNote->cn_number, 'creditnotes.show', 'creditNote');
 
         return Reply::redirect(route('creditnotes.index'), __('messages.recordSaved'));
+    }
+
+    /**
+     * Phase A numbering fix (docs/erp/phase-a/numbering-design.md) - see
+     * OrderController::resolveOrderNumber() for the full rationale: a
+     * genuinely different submitted value is honored as a deliberate manual
+     * override (now protected by credit_notes_company_id_cn_number_unique);
+     * the common case (nothing submitted, or the client echoed the on-screen
+     * suggestion back) is resolved via the safe, row-locked allocator.
+     */
+    private function resolveCreditNoteNumber(?string $submitted): string
+    {
+        $allocation = app(DocumentNumberService::class)->allocate($this->company->id, DocumentNumberService::TYPE_CREDIT_NOTE);
+        $submitted = trim((string) $submitted);
+
+        if ($submitted !== '' && $submitted !== $allocation->formatted) {
+            return $submitted;
+        }
+
+        return $allocation->formatted;
     }
 
     public function download($id)

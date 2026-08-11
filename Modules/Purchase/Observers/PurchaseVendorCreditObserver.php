@@ -50,7 +50,19 @@ class PurchaseVendorCreditObserver
         if (!isRunningInConsoleOrSeeding()) {
 
             if($vendorCredit->isDirty('vendor_id')){
-                event(new VendorCreditEvent($vendorCredit, $vendorCredit->vendors ));
+                // Phase A Task 4 item 5 (docs/erp/phase-a/posting-audit.md):
+                // was a synchronous event() call before the item/image
+                // creation loop below, all inside VendorCreditController::
+                // store()'s retryable transaction (Task 0/1) - a confirmed
+                // live instance of the notification-before-writes risk from
+                // the posting audit (the same pattern also present, and
+                // fixed, in applyBillCredit() as part of Task 4 item 1).
+                // DB::afterCommit() defers it to fire exactly once, only
+                // after the whole transaction actually commits.
+                $vendors = $vendorCredit->vendors;
+                \Illuminate\Support\Facades\DB::afterCommit(function () use ($vendorCredit, $vendors) {
+                    event(new VendorCreditEvent($vendorCredit, $vendors));
+                });
             }
 
             if (!empty(request()->item_name)){

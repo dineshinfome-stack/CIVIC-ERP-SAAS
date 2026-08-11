@@ -86,7 +86,20 @@ class CreditNoteObserver
                 $notifyUser = User::withoutGlobalScope(ActiveScope::class)->findOrFail($clientId);
                 // Notify client
                 if ($notifyUser) {
-                    event(new NewCreditNoteEvent($creditNote, $notifyUser));
+                    // Phase A Task 4 item 5 (docs/erp/phase-a/posting-audit.md):
+                    // was a synchronous event() call before the Payment
+                    // write below and before CreditNoteController::store()'s
+                    // own item-creation loop that continues after
+                    // $creditNote->save() returns - all inside one
+                    // retryable transaction (Task 1), so a deadlock-
+                    // triggered retry could have fired this notification
+                    // more than once (the confirmed live instance from the
+                    // posting audit). DB::afterCommit() defers it to fire
+                    // exactly once, only after that whole transaction
+                    // actually commits - never on rollback.
+                    \Illuminate\Support\Facades\DB::afterCommit(function () use ($creditNote, $notifyUser) {
+                        event(new NewCreditNoteEvent($creditNote, $notifyUser));
+                    });
                 }
             }
 

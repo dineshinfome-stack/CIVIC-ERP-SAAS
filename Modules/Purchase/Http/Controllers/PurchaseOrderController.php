@@ -160,28 +160,62 @@ class PurchaseOrderController extends AccountBaseController
             }
         }
 
-        $order = new PurchaseOrder();
-        $order->purchase_order_number = $request->purchase_order_number;
-        $order->currency_id = $request->currency_id ?? null;
-        $order->default_currency_id = company()->currency_id;
-        $order->exchange_rate = $request->exchange_rate;
-        $order->vendor_id = $request->vendor_id ?? null;
-        $order->purchase_date = Carbon::createFromFormat($this->company->date_format, $request->purchase_date)->format('Y-m-d');
-        $order->expected_delivery_date = Carbon::createFromFormat($this->company->date_format, $request->expected_date)->format('Y-m-d');
-        $order->sub_total = round($request->sub_total, 2);
-        $order->discount = round($request->discount_value, 2);
-        $order->discount_type = $request->discount_type ?? 'percent';
-        $order->delivery_status = $request->delivery_status;
-        $order->total = round($request->total, 2);
-        $order->address_id = $request->address_id;
-        $order->note = trim_editor($request->note);
-        $order->save();
+        // Phase A Task 0: allocate() + save() now share one caller-owned
+        // transaction with a retry attempt count, so (a) a failed save never
+        // burns an already-committed sequence number and (b) a deadlock
+        // during resolvePurchaseOrderNumber()'s nested allocate() call is
+        // retried here, by the owner of this transaction - see
+        // App\Services\DocumentNumberService's class docblock RETRY CONTRACT.
+        $order = DB::transaction(function () use ($request) {
+            $order = new PurchaseOrder();
+            $order->purchase_order_number = $this->resolvePurchaseOrderNumber($request->purchase_order_number);
+            $order->currency_id = $request->currency_id ?? null;
+            $order->default_currency_id = company()->currency_id;
+            $order->exchange_rate = $request->exchange_rate;
+            $order->vendor_id = $request->vendor_id ?? null;
+            $order->purchase_date = Carbon::createFromFormat($this->company->date_format, $request->purchase_date)->format('Y-m-d');
+            $order->expected_delivery_date = Carbon::createFromFormat($this->company->date_format, $request->expected_date)->format('Y-m-d');
+            $order->sub_total = round($request->sub_total, 2);
+            $order->discount = round($request->discount_value, 2);
+            $order->discount_type = $request->discount_type ?? 'percent';
+            $order->delivery_status = $request->delivery_status;
+            $order->total = round($request->total, 2);
+            $order->address_id = $request->address_id;
+            $order->note = trim_editor($request->note);
+            $order->save();
+
+            return $order;
+        }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
 
         if ($order->send_status == 1) {
             return Reply::successWithData(__('purchase::messages.orderSentSuccessfully'), ['redirectUrl' => $redirectUrl, 'orderID' => $order->id]);
         }
 
         return Reply::successWithData(__('messages.recordSaved'), ['redirectUrl' => $redirectUrl, 'orderID' => $order->id]);
+    }
+
+    /**
+     * Phase A numbering fix (docs/erp/phase-a/numbering-design.md) - see
+     * App\Http\Controllers\OrderController::resolveOrderNumber() for the full
+     * rationale. purchase_order_number is a plain integer column (unlike the
+     * varchar display-formatted columns elsewhere), so the comparison is
+     * numeric: a submitted value equal to the safely-allocated number is
+     * treated as "accepted the suggestion" (the common, safe path); a
+     * genuinely different positive integer is honored as a deliberate manual
+     * override, now protected by purchase_orders_company_id_number_unique.
+     */
+    private function resolvePurchaseOrderNumber($submitted): int
+    {
+        $allocation = app(\App\Services\DocumentNumberService::class)->allocate(
+            $this->company->id,
+            \App\Services\DocumentNumberService::TYPE_PURCHASE_ORDER
+        );
+
+        if (is_numeric($submitted) && (int) $submitted > 0 && (int) $submitted !== $allocation->number) {
+            return (int) $submitted;
+        }
+
+        return $allocation->number;
     }
 
     /**

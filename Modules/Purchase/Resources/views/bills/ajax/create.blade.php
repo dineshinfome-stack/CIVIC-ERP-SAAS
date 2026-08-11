@@ -12,6 +12,7 @@
     <hr class="m-0 border-top-grey">
     <!-- FORM START -->
     <x-form class="c-inv-form" id="save-bill-data-form">
+        <input type="hidden" name="idempotency_token" value="{{ $idempotencyToken ?? '' }}">
 
         <!-- BILL NUMBER, DATE, FREQUENCY START -->
         <div class="px-3 pt-3 row px-lg-4 px-md-4">

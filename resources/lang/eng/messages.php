@@ -350,6 +350,7 @@ return array(
     'cronIsNotRunning' => 'It appears that your cron job has not run in the last 48 hours. Please check to ensure that it is properly configured. This message will automatically disappear once the cron job is functioning correctly again.',
     'resolveTicketInfo' => 'Tickets with status Closed or Resolved.',
     'invoicePaymentExceedError' => 'Payment amount cannot be more than invoice due amount.',
+    'creditNoteExceedsInvoiceBalance' => 'Total credited amount cannot be more than the invoice balance.',
     'paymentFailed' => 'Payment Failed.',
     'invalidPayload' => 'Invalid Payload.',
     'invalidSignature' => 'Invalid Signature.',

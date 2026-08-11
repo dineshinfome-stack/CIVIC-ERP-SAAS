@@ -86,6 +86,7 @@ class CreditNoteTransactionSafetyTest extends TestCase
             'quantity' => [1],
             'cost_per_item' => [50],
             'amount' => [50],
+            'idempotency_token' => (string) \Illuminate\Support\Str::uuid(),
         ]);
 
         $response->assertSessionDoesntHaveErrors();

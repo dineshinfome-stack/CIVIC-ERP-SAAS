@@ -3,12 +3,25 @@
 namespace Tests\Feature;
 
 use App\Models\MobileAppDownloadSetting;
-use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Tests\TestCase;
 
+/**
+ * Phase A Task 6 (docs/erp/phase-a/test-environment.md "Legacy tests"):
+ * previously used RefreshDatabase with no seeding - the first test using
+ * that trait in a given phpunit process runs a real, unseeded migrate:fresh,
+ * wiping every other test's seed data (the admin user/company fixtures most
+ * of this suite depends on) for the rest of that process, regardless of
+ * execution order. This table needs no schema rebuild to test correctly: it
+ * is a genuine app-migration-time singleton (2026_04_15_100000_create_
+ * mobile_app_download_settings_table.php inserts its one row directly in
+ * up()), already present after the one migrate:fresh the whole suite
+ * bootstraps from - DatabaseTransactions (roll back per test, never touch
+ * schema) is both sufficient and correct here.
+ */
 class MobileAppDownloadSettingsTest extends TestCase
 {
-    use RefreshDatabase;
+    use DatabaseTransactions;
 
     public function test_guest_is_redirected_from_downloads_settings(): void
     {
