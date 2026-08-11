@@ -59,14 +59,91 @@ class EstimateObserver
             $estimate->company_id = company()->id;
         }
 
+        // Phase A.1 (docs/erp/phase-a1/estimate-numbering-audit.md,
+        // final-report.md "Observer correction"): this hook no longer
+        // allocates numbers or infers automatic-vs-manual intent from
+        // is_numeric($estimate->estimate_number) - the field is a plain,
+        // always-editable text input, so a user can legitimately type a
+        // genuine numeric MANUAL value, making that inference unsafe (the
+        // exact review-gate finding this correction addresses). Every real
+        // creation call site (EstimateController::store(), the REST API's
+        // EstimateController::storing()) now sets number_mode explicitly and
+        // either allocates via DocumentNumberService (setting
+        // estimate_number AND original_estimate_number directly, from the
+        // known numeric allocation - see those methods) or assigns a manual
+        // estimate_number and leaves original_estimate_number for this
+        // observer to derive deterministically below.
+        //
+        // The is_null() check is what makes this safe for both cases without
+        // the observer needing to know which one happened: an automatic
+        // allocation already set original_estimate_number before save(), so
+        // this is skipped entirely (never re-parses the formatted display
+        // string); a manual submission (or a legacy/seeder call site that
+        // only ever set estimate_number) leaves it null, so it's derived
+        // here.
+        if (is_null($estimate->original_estimate_number)) {
+            $estimate->original_estimate_number = $this->deriveOriginalEstimateNumber($estimate);
+        }
+    }
 
-        if (is_numeric($estimate->estimate_number)) {
-            $estimate->estimate_number = $estimate->formatEstimateNumber();
+    /**
+     * Deterministic, anchored derivation of the raw sequence identity from a
+     * MANUAL estimate_number - replaces the previous naive
+     * str($number)->replace($prefix.$separator, ''), which removed the
+     * prefix+separator substring wherever it occurred in the string (not
+     * just a leading match), and silently produced an empty string - later
+     * (int)-cast to 0 by Estimate::lastEstimateNumber() - for any value that
+     * didn't contain that exact substring at all.
+     *
+     * Rules, in order:
+     * 1. null/empty estimate_number -> preserved as null/empty. Never guessed.
+     * 2. Plain numeric value (e.g. a manually-typed "42", with no
+     *    prefix/separator at all) -> the number itself IS the raw identity;
+     *    preserved as-is. This is "compatible numeric identity" - the same
+     *    value DocumentNumberService's own resolveInitialNextNumber() would
+     *    read back via its `^[0-9]+$` filter.
+     * 3. A value that starts with EXACTLY the configured
+     *    prefix+separator (a plain string comparison, not a regex - so
+     *    regex-sensitive characters in the prefix/separator, e.g. `.`, `*`,
+     *    `(`, `)`, need no escaping and cannot be misinterpreted) -> only
+     *    that leading match is stripped; whatever remains (even if the
+     *    separator or prefix text also appears again later in the string) is
+     *    the raw identity. Anchored at the start only - never removes
+     *    matching text from the middle.
+     * 4. Anything else (a non-standard manual value that does not start with
+     *    the expected prefix+separator, or an empty configured prefix and
+     *    separator with a non-numeric value that therefore has nothing to
+     *    anchor against) -> preserved EXACTLY as submitted. Never converted
+     *    to zero, never emptied, never guessed - see the class/final-report
+     *    documentation for why original_estimate_number intentionally equals
+     *    estimate_number verbatim in this case (there is no separate raw
+     *    sequence to extract from a value the app never generated), and why
+     *    this is safe: DocumentNumberService::resolveInitialNextNumber()
+     *    already excludes any non-numeric value from its MAX() lookup
+     *    regardless of what is stored here.
+     */
+    private function deriveOriginalEstimateNumber(Estimate $estimate): ?string
+    {
+        $estimateNumber = $estimate->estimate_number;
+
+        if ($estimateNumber === null || $estimateNumber === '') {
+            return $estimateNumber;
         }
 
-        $invoiceSettings = (company()) ? company()->invoiceSetting : $estimate->company->invoiceSetting;
-        $estimate->original_estimate_number = str($estimate->estimate_number)->replace($invoiceSettings->estimate_prefix . $invoiceSettings->estimate_number_separator, '');
+        if (is_numeric($estimateNumber)) {
+            return $estimateNumber;
+        }
 
+        $invoiceSettings = company() ? company()->invoiceSetting : $estimate->company->invoiceSetting;
+        $expectedLeading = ($invoiceSettings->estimate_prefix ?? '') . ($invoiceSettings->estimate_number_separator ?? '');
+
+        if ($expectedLeading !== '' && str_starts_with($estimateNumber, $expectedLeading)) {
+            $suffix = substr($estimateNumber, strlen($expectedLeading));
+
+            return $suffix !== '' ? $suffix : $estimateNumber;
+        }
+
+        return $estimateNumber;
     }
 
     public function created(Estimate $estimate)

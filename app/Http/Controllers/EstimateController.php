@@ -170,33 +170,85 @@ class EstimateController extends AccountBaseController
             }
         }
 
-        $estimate = new Estimate();
-        $estimate->client_id = $request->client_id;
-        $estimate->project_id = $request->project_id ?? null;
-        $estimate->valid_till = companyToYmd($request->valid_till);
-        $estimate->sub_total = round($request->sub_total, 2);
-        $estimate->total = round($request->total, 2);
-        $estimate->currency_id = $request->currency_id;
-        $estimate->note = trim_editor($request->note);
-        $estimate->discount = round($request->discount_value, 2);
-        $estimate->discount_type = $request->discount_type;
-        $estimate->status = 'waiting';
-        $estimate->description = trim_editor($request->description);
-        $estimate->estimate_number = $request->estimate_number;
-        $estimate->estimate_request_id = $request->estimate_request_id ?? null;
-        $estimate->save();
+        // Phase A.1 (docs/erp/phase-a1/estimate-numbering-audit.md,
+        // migration-plan.md): number_mode is the explicit contract StoreEstimate
+        // validated and defaulted - 'automatic' means allocate a fresh,
+        // concurrency-safe number via DocumentNumberService and ignore whatever
+        // (possibly stale) value the client submitted; 'manual' means honor the
+        // submitted value verbatim (already validated unique for this company by
+        // StoreEstimate). Allocation happens INSIDE this transaction, matching
+        // the RETRY CONTRACT documented on DocumentNumberService - a deadlock
+        // re-runs this whole closure, including allocation, exactly once more
+        // per attempt, up to RECOMMENDED_RETRY_ATTEMPTS.
+        $numberMode = $request->number_mode;
 
-        if (request()->has('estimate_request_id')) {
-            $estimateRequest = EstimateRequest::findOrFail(request('estimate_request_id'));
-            $estimateRequest->update(['status' => 'accepted', 'estimate_id' => $estimate->id]);
+        try {
+            $estimate = DB::transaction(function () use ($request, $numberMode) {
+                $estimate = new Estimate();
+                $estimate->client_id = $request->client_id;
+                $estimate->project_id = $request->project_id ?? null;
+                $estimate->valid_till = companyToYmd($request->valid_till);
+                $estimate->sub_total = round($request->sub_total, 2);
+                $estimate->total = round($request->total, 2);
+                $estimate->currency_id = $request->currency_id;
+                $estimate->note = trim_editor($request->note);
+                $estimate->discount = round($request->discount_value, 2);
+                $estimate->discount_type = $request->discount_type;
+                $estimate->status = 'waiting';
+                $estimate->description = trim_editor($request->description);
+                $estimate->estimate_request_id = $request->estimate_request_id ?? null;
+                $estimate->company_id = $this->company->id;
+
+                if ($numberMode === 'manual') {
+                    $estimate->estimate_number = $request->estimate_number;
+                    // original_estimate_number left null here - EstimateObserver::
+                    // creating() derives it deterministically from this manual
+                    // value (see Task 4).
+                } else {
+                    $allocation = app(\App\Services\DocumentNumberService::class)->allocate(
+                        $this->company->id,
+                        \App\Services\DocumentNumberService::TYPE_ESTIMATE
+                    );
+                    $estimate->estimate_number = $allocation->formatted;
+                    // Set directly from the known numeric allocation - the
+                    // observer must NOT re-derive this by re-parsing the
+                    // formatted display string (see EstimateObserver::creating()).
+                    $estimate->original_estimate_number = (string) $allocation->number;
+                }
+
+                $estimate->save();
+
+                if ($request->filled('estimate_request_id')) {
+                    $estimateRequest = EstimateRequest::findOrFail($request->estimate_request_id);
+                    $estimateRequest->update(['status' => 'accepted', 'estimate_id' => $estimate->id]);
+                }
+
+                // To add custom fields data
+                if ($request->custom_fields_data) {
+                    $estimate->updateCustomFieldData($request->custom_fields_data);
+                }
+
+                return $estimate;
+            }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
+        } catch (\Illuminate\Database\QueryException $e) {
+            // A manual number's uniqueness was already checked by StoreEstimate's
+            // Rule::unique() before this method ever ran - this is only reached
+            // if a genuinely concurrent request won a race against that
+            // unlocked pre-check. Laravel's own transaction() retry never
+            // retries a plain duplicate-key violation (only deadlocks), so this
+            // is a real, final conflict, not a transient one - converted to a
+            // normal validation-style response, never an uncaught 500.
+            if ($this->isDuplicateEstimateNumber($e)) {
+                return Reply::error(__('validation.unique', ['attribute' => __('modules.estimates.estimatesNumber')]));
+            }
+
+            throw $e;
         }
 
-
-        // To add custom fields data
-        if ($request->custom_fields_data) {
-            $estimate->updateCustomFieldData($request->custom_fields_data);
-        }
-
+        // Search indexing is best-effort metadata, not part of the estimate's
+        // own financial identity - deliberately outside the retryable
+        // transaction (a deadlock-triggered retry must never risk inserting it
+        // twice for the same estimate).
         $this->logSearchEntry($estimate->id, $estimate->estimate_number, 'estimates.show', 'estimate');
 
         $redirectUrl = urldecode($request->redirect_url);
@@ -206,6 +258,18 @@ class EstimateController extends AccountBaseController
         }
 
         return Reply::successWithData(__('messages.recordSaved'), ['estimateId' => $estimate->id, 'redirectUrl' => $redirectUrl]);
+    }
+
+    /**
+     * SQLSTATE 23000 + driver error 1062 = MySQL/MariaDB duplicate-entry -
+     * matches the same check DocumentNumberService uses internally
+     * (isDuplicateKeyViolation()), duplicated here rather than exposing that
+     * private method, since the meaning ("this exact conflict, not some other
+     * integrity error") is what matters, not code reuse.
+     */
+    private function isDuplicateEstimateNumber(\Illuminate\Database\QueryException $e): bool
+    {
+        return $e->getCode() === '23000' && (int) ($e->errorInfo[1] ?? 0) === 1062;
     }
 
     public function show($id)
