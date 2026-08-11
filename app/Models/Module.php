@@ -2067,6 +2067,23 @@ class Module extends BaseModel
 
             ],
         ],
+        // Phase 1A (docs/erp/phase-1/proposed-architecture.md Task 9):
+        // a single, minimal permission gating warehouse/bin/inventory
+        // lifecycle configuration - no stock-quantity/opening-balance/
+        // batch/serial/reservation UI exists in this phase for any
+        // permission to gate. Picked up idempotently by re-running the
+        // existing ModulePermissionSeeder (Permission::updateOrCreate()
+        // already makes it safe to run repeatedly).
+        [
+            'module_name' => 'inventory',
+            'permissions' => [
+                [
+                    'allowed_permissions' => Permission::ALL_NONE,
+                    'is_custom' => 1,
+                    'name' => 'manage_inventory_settings',
+                ],
+            ],
+        ],
     ];
 
     public function permissions(): HasMany

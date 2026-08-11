@@ -109,13 +109,41 @@ class CompanyRegisterController extends FrontBaseController
                 return Reply::redirect(route('front.signup.index'));
             }
         } catch (TransportException $e) {
+            // Phase 1A database-incident follow-up
+            // (docs/erp/phase-1/phase-1a-database-incident.md
+            // §"company provisioning atomicity"): the SMTP failure detail
+            // (host, credentials fragments, etc.) is logged server-side
+            // only - never appended to the response, which previously
+            // exposed $e->getMessage() directly to the registering user.
             DB::rollback();
 
-            return Reply::error('Please contact administrator to set SMTP details to add company.<br>' . $e->getMessage(), 'smtp_error');
-        } catch (\Exception $e) {
+            \Illuminate\Support\Facades\Log::error('Company registration failed: SMTP transport error.', [
+                'exception_message' => $e->getMessage(),
+                'exception_trace' => $e->getTraceAsString(),
+                'company_name' => $request->company_name,
+            ]);
+
+            return Reply::error('Please contact the administrator to configure SMTP details.', 'smtp_error');
+        } catch (\Throwable $e) {
+            // \Throwable, not just \Exception (a second review round found
+            // a TypeError/Error here would previously bypass this catch
+            // entirely, surfacing a raw 500 with an open, silently-
+            // abandoned transaction). Full exception detail logged
+            // server-side only; the response is always the same generic,
+            // translated string - never $e->getMessage(), which can
+            // contain SQL fragments, table/column names, or filesystem
+            // paths from the underlying error.
             DB::rollback();
 
-            return Reply::error('Some error occurred when inserting the data. Please try again or contact support: ' . $e->getMessage());
+            \Illuminate\Support\Facades\Log::error('Company registration failed and was rolled back.', [
+                'exception_class' => get_class($e),
+                'exception_message' => $e->getMessage(),
+                'exception_trace' => $e->getTraceAsString(),
+                'company_name' => $request->company_name,
+                'company_email' => $request->email,
+            ]);
+
+            return Reply::error(__('messages.errorOccured'));
         }
 
         return Reply::redirect(getDomainSpecificUrl(route('login'), $company), __('superadmin.signUpThankYou'));

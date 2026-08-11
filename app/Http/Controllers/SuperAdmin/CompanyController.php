@@ -119,29 +119,69 @@ class CompanyController extends AccountBaseController
 
         DB::beginTransaction();
 
-        $company = $this->storeAndUpdate(new Company(), $request);
+        // Phase 1A database-incident follow-up
+        // (docs/erp/phase-1/phase-1a-database-incident.md §"company
+        // provisioning atomicity"): this method previously had no catch/
+        // rollback at all, relying only on the connection being closed at
+        // request end to implicitly roll back an open transaction - true,
+        // but silent, and it surfaced a raw uncaught-exception page
+        // instead of a clean error response. Now matches
+        // SuperAdmin\CompanyRegisterController::store()'s catch/rollback
+        // pattern (the other real company-creation path), so both behave
+        // consistently: any failure during company creation - including
+        // CompanyObserver::created()'s inventorySettings() step - rolls
+        // back everything and returns a clean, generic error, never a
+        // misleading success response and never a silently-partial
+        // company.
+        //
+        // Catches \Throwable, not just \Exception: a TypeError or other
+        // Error (e.g. a bad argument passed to a strictly-typed method
+        // somewhere in this chain) must roll back exactly the same way a
+        // normal Exception does - a second review round found the
+        // original \Exception-only catch would let those leak through as
+        // a raw 500 with an open, silently-abandoned transaction. The
+        // full exception (message, class, stack trace) is logged
+        // server-side for diagnosis; the user-facing response is always
+        // the same generic, translated string - never $e->getMessage(),
+        // which can contain SQL fragments, table/column names, or
+        // filesystem paths from the underlying error.
+        try {
+            $company = $this->storeAndUpdate(new Company(), $request);
 
-        $globalCurrency = GlobalCurrency::findOrFail($request->currency_id);
+            $globalCurrency = GlobalCurrency::findOrFail($request->currency_id);
 
-        $currency = Currency::where('currency_code', $globalCurrency->currency_code)
-            ->where('company_id', $company->id)
-            ->first();
+            $currency = Currency::where('currency_code', $globalCurrency->currency_code)
+                ->where('company_id', $company->id)
+                ->first();
 
-        if (is_null($currency)) {
-            $currency = $this->newCurrency($globalCurrency, $company);
+            if (is_null($currency)) {
+                $currency = $this->newCurrency($globalCurrency, $company);
+            }
+
+            $company->currency_id = $currency->id;
+            $company->save();
+
+            // To add custom fields data
+            if ($request->custom_fields_data) {
+                $company->updateCustomFieldData($request->custom_fields_data);
+            }
+
+            $this->addUser($company, $request);
+
+            DB::commit();
+        } catch (\Throwable $e) {
+            DB::rollback();
+
+            \Illuminate\Support\Facades\Log::error('Company creation failed and was rolled back.', [
+                'exception_class' => get_class($e),
+                'exception_message' => $e->getMessage(),
+                'exception_trace' => $e->getTraceAsString(),
+                'company_name' => $request->company_name,
+                'company_email' => $request->company_email,
+            ]);
+
+            return Reply::error(__('messages.errorOccured'));
         }
-
-        $company->currency_id = $currency->id;
-        $company->save();
-
-        // To add custom fields data
-        if ($request->custom_fields_data) {
-            $company->updateCustomFieldData($request->custom_fields_data);
-        }
-
-        $this->addUser($company, $request);
-
-        DB::commit();
 
         return Reply::redirect(route('superadmin.companies.index'), __('messages.companyCreated'));
     }

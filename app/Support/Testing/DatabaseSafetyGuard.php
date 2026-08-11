@@ -58,6 +58,31 @@ class DatabaseSafetyGuard
     }
 
     /**
+     * Phase 1A database-incident follow-up (docs/erp/phase-1/
+     * phase-1a-database-incident.md §4): every concurrency child process
+     * must print/verify its resolved environment and database before
+     * writing, not just pass a silent guard check - a printed line in
+     * the process's own output is a visible, per-run audit trail, not
+     * something that has to be reconstructed after the fact from
+     * database timestamps and web server logs the way that incident
+     * had to be. Call this immediately after ensureSafeToDestroy()
+     * passes, and print/log its result before any write.
+     *
+     * @return array{connection: string|null, database: string|null, host: string|null, app_env: string}
+     */
+    public static function resolvedEnvironmentSummary(?string $connectionName = null): array
+    {
+        $connectionName ??= self::configValue('database.default');
+
+        return [
+            'app_env' => self::rawAppEnv(),
+            'connection' => $connectionName,
+            'database' => $connectionName !== null ? self::configValue("database.connections.{$connectionName}.database") : null,
+            'host' => $connectionName !== null ? self::configValue("database.connections.{$connectionName}.host") : null,
+        ];
+    }
+
+    /**
      * @param string|null $devEnvPath Override for the real .env file - test-only, defaults to base_path('.env').
      * @param string|null $testingEnvPath Override for .env.testing - test-only, defaults to base_path('.env.testing').
      * @return string[] Human-readable failure reasons - empty means safe.
