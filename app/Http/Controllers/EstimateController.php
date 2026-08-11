@@ -667,19 +667,26 @@ class EstimateController extends AccountBaseController
 
     public function accept(EstimateAcceptRequest $request, $id)
     {
-        DB::beginTransaction();
-
         $estimate = Estimate::with('sign', 'items')->findOrFail($id);
 
+        // Fast, unlocked pre-check - preserves the existing early-rejection
+        // behavior (no file I/O at all) for the ordinary, non-racing case.
+        // The authoritative check that actually closes the race is the
+        // locked re-check inside the transaction below.
+        //
+        // Phase A Task 5 (docs/erp/phase-a/idempotency-design.md): resolves
+        // to the existing result (success) rather than erroring - see the
+        // matching comment in PublicUrlController::estimateAccept() for the
+        // full rationale.
         /** @phpstan-ignore-next-line */
         if ($estimate && $estimate->sign) {
-            return Reply::error(__('messages.alreadySigned'));
+            return Reply::redirect(route('estimates.index'), __('messages.estimateSigned'));
         }
 
-        $accept = new AcceptEstimate();
-        $accept->full_name = $request->first_name . ' ' . $request->last_name;
-        $accept->estimate_id = $estimate->id;
-        $accept->email = $request->email;
+        // Phase A Task 4 item 7 (docs/erp/phase-a/posting-audit.md): file
+        // I/O must not live inside the retryable transaction below - it
+        // doesn't depend on anything the transaction creates, so it happens
+        // once, up front.
         $imageName = null;
 
         if ($request->signature_type == 'signature') {
@@ -700,78 +707,123 @@ class EstimateController extends AccountBaseController
             }
         }
 
-        $accept->signature = $imageName;
-        $accept->save();
+        try {
+            DB::transaction(function () use ($request, $id, $imageName) {
+                // Phase A Task 4 item 7: the estimate row is locked FIRST,
+                // then re-checked for an existing acceptance under that lock
+                // - this is what actually closes the race the unlocked
+                // pre-check above cannot. The accept_estimates.estimate_id
+                // and invoices.estimate_id unique constraints (migrations
+                // 2026_08_10_160001/160002) are the DB-enforced backstop
+                // behind this lock.
+                $estimate = Estimate::where('id', $id)->lockForUpdate()->firstOrFail();
 
-        $itemResponses = (array) $request->input('item_responses', []);
-        $acceptedItemIds = [];
-
-        foreach ($estimate->items as $estimateItem) {
-            $response = $itemResponses[$estimateItem->id] ?? $estimateItem->client_response ?? 'yes';
-            $response = in_array($response, ['yes', 'no']) ? $response : 'yes';
-
-            $estimateItem->client_response = $response;
-            $estimateItem->save();
-
-            if ($response === 'yes') {
-                $acceptedItemIds[] = $estimateItem->id;
-            }
-        }
-
-        $acceptedItems = collect($estimate->items)->whereIn('id', $acceptedItemIds)->values();
-        $totals = $this->calculateInvoiceTotalsFromEstimateItems($estimate, $acceptedItems);
-
-        $estimate->sub_total = $totals['sub_total'];
-        $estimate->discount = $totals['discount_value'];
-        $estimate->total = $totals['total'];
-        $estimate->status = 'accepted';
-        $estimate->save();
-
-        $invoiceExist = Invoice::where('estimate_id', $estimate->id)->first();
-
-        if (is_null($invoiceExist)) {
-
-            $invoice = new Invoice();
-
-            $invoice->client_id = $estimate->client_id;
-            $invoice->issue_date = now($this->company->timezone)->format('Y-m-d');
-            $invoice->due_date = now($this->company->timezone)->addDays(invoice_setting()->due_after)->format('Y-m-d');
-            $invoice->sub_total = $totals['sub_total'];
-            $invoice->discount = $totals['discount_value'];
-            $invoice->discount_type = $estimate->discount_type;
-            $invoice->total = $totals['total'];
-            $invoice->currency_id = $estimate->currency_id;
-            $invoice->note = trim_editor($estimate->note);
-            $invoice->status = 'unpaid';
-            $invoice->estimate_id = $estimate->id;
-            $invoice->invoice_number = Invoice::lastInvoiceNumber() + 1;
-            $invoice->save();
-
-            /** @phpstan-ignore-next-line */
-            foreach ($acceptedItems as $item) :
-                if (!is_null($item)) {
-                    InvoiceItems::create(
-                        [
-                            'invoice_id' => $invoice->id,
-                            'item_name' => $item->item_name,
-                            'item_summary' => $item->item_summary ?: '',
-                            'type' => 'item',
-                            'quantity' => $item->quantity,
-                            'unit_price' => round($item->unit_price, 2),
-                            'amount' => round($item->amount, 2),
-                            'taxes' => $item->taxes
-                        ]
-                    );
+                if (AcceptEstimate::where('estimate_id', $estimate->id)->exists()) {
+                    throw new \App\Exceptions\EstimateAlreadyAcceptedException($estimate->id);
                 }
 
-            endforeach;
+                $estimate->load('items');
 
-            // Log search
-            $this->logSearchEntry($invoice->id, $invoice->invoice_number, 'invoices.show', 'invoice');
+                $accept = new AcceptEstimate();
+                $accept->full_name = $request->first_name . ' ' . $request->last_name;
+                $accept->estimate_id = $estimate->id;
+                $accept->email = $request->email;
+                $accept->signature = $imageName;
+                $accept->save();
+
+                $itemResponses = (array) $request->input('item_responses', []);
+                $acceptedItemIds = [];
+
+                foreach ($estimate->items as $estimateItem) {
+                    $response = $itemResponses[$estimateItem->id] ?? $estimateItem->client_response ?? 'yes';
+                    $response = in_array($response, ['yes', 'no']) ? $response : 'yes';
+
+                    $estimateItem->client_response = $response;
+                    $estimateItem->save();
+
+                    if ($response === 'yes') {
+                        $acceptedItemIds[] = $estimateItem->id;
+                    }
+                }
+
+                $acceptedItems = collect($estimate->items)->whereIn('id', $acceptedItemIds)->values();
+                $totals = $this->calculateInvoiceTotalsFromEstimateItems($estimate, $acceptedItems);
+
+                $estimate->sub_total = $totals['sub_total'];
+                $estimate->discount = $totals['discount_value'];
+                $estimate->total = $totals['total'];
+                $estimate->status = 'accepted';
+                $estimate->save();
+
+                // Still under the same estimate-row lock acquired above, so
+                // this existence check is now race-safe too (previously a
+                // plain unlocked read-then-write).
+                $invoiceExist = Invoice::where('estimate_id', $estimate->id)->first();
+
+                if (is_null($invoiceExist)) {
+
+                    // Phase A Task 1: was Invoice::lastInvoiceNumber() + 1, no
+                    // locking, company_id left to InvoiceObserver's
+                    // session-implicit fallback. Nested (not replacing)
+                    // inside this method's outer transaction - see
+                    // App\Services\DocumentNumberService's class docblock
+                    // RETRY CONTRACT for why the retry boundary is this inner
+                    // call.
+                    $invoice = DB::transaction(function () use ($estimate, $totals) {
+                        $invoice = new Invoice();
+
+                        $invoice->company_id = $this->company->id;
+                        $invoice->client_id = $estimate->client_id;
+                        $invoice->issue_date = now($this->company->timezone)->format('Y-m-d');
+                        $invoice->due_date = now($this->company->timezone)->addDays(invoice_setting()->due_after)->format('Y-m-d');
+                        $invoice->sub_total = $totals['sub_total'];
+                        $invoice->discount = $totals['discount_value'];
+                        $invoice->discount_type = $estimate->discount_type;
+                        $invoice->total = $totals['total'];
+                        $invoice->currency_id = $estimate->currency_id;
+                        $invoice->note = trim_editor($estimate->note);
+                        $invoice->status = 'unpaid';
+                        $invoice->estimate_id = $estimate->id;
+
+                        $allocation = app(\App\Services\DocumentNumberService::class)->allocate(
+                            $this->company->id,
+                            \App\Services\DocumentNumberService::TYPE_INVOICE
+                        );
+                        $invoice->invoice_number = $allocation->formatted;
+                        $invoice->save();
+
+                        return $invoice;
+                    }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
+
+                    /** @phpstan-ignore-next-line */
+                    foreach ($acceptedItems as $item) :
+                        if (!is_null($item)) {
+                            InvoiceItems::create(
+                                [
+                                    'invoice_id' => $invoice->id,
+                                    'item_name' => $item->item_name,
+                                    'item_summary' => $item->item_summary ?: '',
+                                    'type' => 'item',
+                                    'quantity' => $item->quantity,
+                                    'unit_price' => round($item->unit_price, 2),
+                                    'amount' => round($item->amount, 2),
+                                    'taxes' => $item->taxes
+                                ]
+                            );
+                        }
+
+                    endforeach;
+
+                    // Log search
+                    $this->logSearchEntry($invoice->id, $invoice->invoice_number, 'invoices.show', 'invoice');
+                }
+            }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
+        } catch (\App\Exceptions\EstimateAlreadyAcceptedException $e) {
+            // Phase A Task 5: the locked re-check caught a genuine race -
+            // resolves to the same success result the winning submission
+            // already produced.
+            return Reply::redirect(route('estimates.index'), __('messages.estimateSigned'));
         }
-
-
-        DB::commit();
 
         return Reply::redirect(route('estimates.index'), __('messages.estimateSigned'));
     }

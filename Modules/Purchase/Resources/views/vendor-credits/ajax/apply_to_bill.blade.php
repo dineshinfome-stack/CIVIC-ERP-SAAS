@@ -126,6 +126,7 @@
             </table>
         </div>
 
+        <input type="hidden" id="vendor-credit-idempotency-token" value="{{ $idempotencyToken ?? '' }}">
         <x-form-actions>
             <x-forms.button-primary id="apply-invoice" class="mr-3" icon="check">@lang('app.apply')</x-forms.button-primary>
             <x-forms.button-cancel :link="route('vendor-credits.index', $vendorCredit->id)" class="border-0">
@@ -226,7 +227,8 @@
 
         data = {
             ...data,
-            remainingAmount: remainingAmount
+            remainingAmount: remainingAmount,
+            idempotency_token: $('#vendor-credit-idempotency-token').val()
         };
 
         let url = "{{ route('vendor-credits.apply_bill_credit', [':id']) }}";

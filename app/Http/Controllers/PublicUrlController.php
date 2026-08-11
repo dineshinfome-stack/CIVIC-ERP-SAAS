@@ -207,21 +207,33 @@ class PublicUrlController extends Controller
 
     public function estimateAccept(EstimateAcceptRequest $request, $id)
     {
-        DB::beginTransaction();
-
         $estimate = Estimate::with('sign', 'items')->findOrFail($id);
         $company = $estimate->company;
 
+        // Fast, unlocked pre-check - preserves the existing early-rejection
+        // behavior (no file I/O at all) for the ordinary, non-racing case of
+        // reloading/resubmitting an already-signed link. The authoritative
+        // check that actually closes the race is the locked re-check inside
+        // the transaction below - this one is purely a UX shortcut.
+        //
+        // Phase A Task 5 (docs/erp/phase-a/idempotency-design.md): resolves
+        // to the existing result (success) rather than erroring - an exact
+        // duplicate submission (double-click, back-button resubmit,
+        // network retry) of an already-accepted estimate is not a failure,
+        // it is the same outcome the first submission already produced.
+        // The estimate/invoice themselves are never re-derived from this
+        // resubmission's form data (item yes/no responses, signature) -
+        // only the FIRST submission's data was ever committed, so this can
+        // never silently apply a materially different outcome.
         /** @phpstan-ignore-next-line */
         if ($estimate && $estimate->sign) {
-            return Reply::error(__('messages.alreadySigned'));
+            return Reply::success(__('messages.estimateSigned'));
         }
 
-        $accept = new AcceptEstimate();
-        $accept->company_id = $estimate->company->id;
-        $accept->full_name = $request->first_name . ' ' . $request->last_name;
-        $accept->estimate_id = $estimate->id;
-        $accept->email = $request->email;
+        // Phase A Task 4 item 7 (docs/erp/phase-a/posting-audit.md): file
+        // I/O must not live inside the retryable transaction below (a
+        // deadlock-triggered retry would re-run it) - it doesn't depend on
+        // anything the transaction creates, so it happens once, up front.
         $imageName = null;
 
         if ($request->signature_type == 'signature') {
@@ -241,92 +253,147 @@ class PublicUrlController extends Controller
             }
         }
 
-        $accept->signature = $imageName;
-        $accept->save();
+        try {
+            $invoice = DB::transaction(function () use ($request, $id, $company, $imageName) {
+                // Phase A Task 4 item 7: the estimate row is locked FIRST,
+                // then re-checked for an existing acceptance under that
+                // lock - this is what actually closes the race the
+                // unlocked pre-check above cannot (two concurrent
+                // submissions of the same public link could otherwise both
+                // pass that check before either commits). The
+                // accept_estimates.estimate_id and invoices.estimate_id
+                // unique constraints (migrations 2026_08_10_160001/160002)
+                // are the DB-enforced backstop behind this lock.
+                $estimate = Estimate::where('id', $id)->lockForUpdate()->firstOrFail();
 
-        $itemResponses = (array) $request->input('item_responses', []);
-        $acceptedItemIds = [];
-
-        foreach ($estimate->items as $estimateItem) {
-            $response = $itemResponses[$estimateItem->id] ?? $estimateItem->client_response ?? 'yes';
-            $response = in_array($response, ['yes', 'no']) ? $response : 'yes';
-
-            $estimateItem->client_response = $response;
-            $estimateItem->save();
-
-            if ($response === 'yes') {
-                $acceptedItemIds[] = $estimateItem->id;
-            }
-        }
-
-        $acceptedItems = collect($estimate->items)->whereIn('id', $acceptedItemIds)->values();
-        $totals = $this->calculateInvoiceTotalsFromEstimateItems($estimate, $acceptedItems);
-
-        $estimate->sub_total = $totals['sub_total'];
-        $estimate->discount = $totals['discount_value'];
-        $estimate->total = $totals['total'];
-        $estimate->status = 'accepted';
-        $estimate->saveQuietly();
-
-        $invoice = new Invoice();
-
-        $invoice->company_id = $company->id;
-        $invoice->client_id = $estimate->client_id;
-        $invoice->issue_date = now($company->timezone)->format('Y-m-d');
-        $invoice->due_date = now($company->timezone)->addDays($company->invoiceSetting->due_after)->format('Y-m-d');
-        $invoice->sub_total = $totals['sub_total'];
-        $invoice->discount = $totals['discount_value'];
-        $invoice->discount_type = $estimate->discount_type;
-        $invoice->total = $totals['total'];
-        $invoice->currency_id = $estimate->currency_id;
-        $invoice->note = trim_editor($estimate->note);
-        $invoice->status = 'unpaid';
-        $invoice->estimate_id = $estimate->id;
-        $invoice->invoice_number = Invoice::lastInvoiceNumber($company->id) + 1;
-        $invoice->save();
-
-        /** @phpstan-ignore-next-line */
-        foreach ($acceptedItems as $item) :
-
-            if (!is_null($item)) {
-                $invoiceItem = InvoiceItems::create(
-                    [
-                        'invoice_id' => $invoice->id,
-                        'item_name' => $item->item_name,
-                        'item_summary' => $item->item_summary ?: '',
-                        'type' => 'item',
-                        'quantity' => $item->quantity,
-                        'unit_price' => round($item->unit_price, 2),
-                        'amount' => round($item->amount, 2),
-                        'taxes' => $item->taxes
-                    ]
-                );
-
-                $estimateItemImage = $item->estimateItemImage;
-
-                if(!is_null($estimateItemImage)) {
-
-                    $file = new InvoiceItemImage();
-
-                    $file->invoice_item_id = $invoiceItem->id;
-
-                    $fileName = Files::generateNewFileName($estimateItemImage->filename);
-
-                    Files::copy(EstimateItemImage::FILE_PATH . '/' . $estimateItemImage->item->id . '/' . $estimateItemImage->hashname, InvoiceItemImage::FILE_PATH . '/' . $invoiceItem->id . '/' . $fileName);
-
-                    $file->filename = $estimateItemImage->filename;
-                    $file->hashname = $fileName;
-                    $file->size = $estimateItemImage->size;
-                    $file->save();
+                if (AcceptEstimate::where('estimate_id', $estimate->id)->exists()) {
+                    throw new \App\Exceptions\EstimateAlreadyAcceptedException($estimate->id);
                 }
-            }
 
-        endforeach;
+                $estimate->load('items');
 
-        // Log search
-        $this->logSearchEntry($invoice->id, $invoice->invoice_number, 'invoices.show', 'invoice');
+                $accept = new AcceptEstimate();
+                $accept->company_id = $estimate->company_id;
+                $accept->full_name = $request->first_name . ' ' . $request->last_name;
+                $accept->estimate_id = $estimate->id;
+                $accept->email = $request->email;
+                $accept->signature = $imageName;
+                $accept->save();
 
-        DB::commit();
+                $itemResponses = (array) $request->input('item_responses', []);
+                $acceptedItemIds = [];
+
+                foreach ($estimate->items as $estimateItem) {
+                    $response = $itemResponses[$estimateItem->id] ?? $estimateItem->client_response ?? 'yes';
+                    $response = in_array($response, ['yes', 'no']) ? $response : 'yes';
+
+                    $estimateItem->client_response = $response;
+                    $estimateItem->save();
+
+                    if ($response === 'yes') {
+                        $acceptedItemIds[] = $estimateItem->id;
+                    }
+                }
+
+                $acceptedItems = collect($estimate->items)->whereIn('id', $acceptedItemIds)->values();
+                $totals = $this->calculateInvoiceTotalsFromEstimateItems($estimate, $acceptedItems);
+
+                $estimate->sub_total = $totals['sub_total'];
+                $estimate->discount = $totals['discount_value'];
+                $estimate->total = $totals['total'];
+                $estimate->status = 'accepted';
+                $estimate->saveQuietly();
+
+                // Phase A Task 1: this is the highest-risk invoice-numbering
+                // call site in the app - public, unauthenticated, reachable
+                // with no rate limiting. Invoice::lastInvoiceNumber($company->id) + 1
+                // had no locking at all. Nested (not replacing) inside this
+                // method's outer transaction - see
+                // App\Services\DocumentNumberService's class docblock RETRY
+                // CONTRACT for why the retry boundary is this inner call.
+                $invoice = DB::transaction(function () use ($company, $estimate, $totals) {
+                    $invoice = new Invoice();
+
+                    $invoice->company_id = $company->id;
+                    $invoice->client_id = $estimate->client_id;
+                    $invoice->issue_date = now($company->timezone)->format('Y-m-d');
+                    $invoice->due_date = now($company->timezone)->addDays($company->invoiceSetting->due_after)->format('Y-m-d');
+                    $invoice->sub_total = $totals['sub_total'];
+                    $invoice->discount = $totals['discount_value'];
+                    $invoice->discount_type = $estimate->discount_type;
+                    $invoice->total = $totals['total'];
+                    $invoice->currency_id = $estimate->currency_id;
+                    $invoice->note = trim_editor($estimate->note);
+                    $invoice->status = 'unpaid';
+                    $invoice->estimate_id = $estimate->id;
+
+                    $allocation = app(\App\Services\DocumentNumberService::class)->allocate(
+                        $company->id,
+                        \App\Services\DocumentNumberService::TYPE_INVOICE
+                    );
+                    $invoice->invoice_number = $allocation->formatted;
+                    $invoice->save();
+
+                    return $invoice;
+                }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
+
+                /** @phpstan-ignore-next-line */
+                foreach ($acceptedItems as $item) :
+
+                    if (!is_null($item)) {
+                        $invoiceItem = InvoiceItems::create(
+                            [
+                                'invoice_id' => $invoice->id,
+                                'item_name' => $item->item_name,
+                                'item_summary' => $item->item_summary ?: '',
+                                'type' => 'item',
+                                'quantity' => $item->quantity,
+                                'unit_price' => round($item->unit_price, 2),
+                                'amount' => round($item->amount, 2),
+                                'taxes' => $item->taxes
+                            ]
+                        );
+
+                        $estimateItemImage = $item->estimateItemImage;
+
+                        if (!is_null($estimateItemImage)) {
+                            // Phase A Task 4 item 7: the source-to-target file
+                            // copy is deferred to DB::afterCommit() - it
+                            // depends on $invoiceItem->id (only real once this
+                            // transaction commits) and must not be re-run by a
+                            // deadlock-triggered retry.
+                            $invoiceItemId = $invoiceItem->id;
+
+                            DB::afterCommit(function () use ($estimateItemImage, $invoiceItemId) {
+                                $file = new InvoiceItemImage();
+                                $file->invoice_item_id = $invoiceItemId;
+
+                                $fileName = Files::generateNewFileName($estimateItemImage->filename);
+
+                                Files::copy(EstimateItemImage::FILE_PATH . '/' . $estimateItemImage->item->id . '/' . $estimateItemImage->hashname, InvoiceItemImage::FILE_PATH . '/' . $invoiceItemId . '/' . $fileName);
+
+                                $file->filename = $estimateItemImage->filename;
+                                $file->hashname = $fileName;
+                                $file->size = $estimateItemImage->size;
+                                $file->save();
+                            });
+                        }
+                    }
+
+                endforeach;
+
+                // Log search
+                $this->logSearchEntry($invoice->id, $invoice->invoice_number, 'invoices.show', 'invoice');
+
+                return $invoice;
+            }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
+        } catch (\App\Exceptions\EstimateAlreadyAcceptedException $e) {
+            // Phase A Task 5: the locked re-check inside the transaction
+            // caught a genuine race (a concurrent submission committed
+            // first) - resolves to the same success result the winning
+            // submission already produced, per the class docblock above.
+            return Reply::success(__('messages.estimateSigned'));
+        }
 
         return Reply::success(__('messages.estimateSigned'));
     }

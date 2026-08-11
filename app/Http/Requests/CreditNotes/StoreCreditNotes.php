@@ -31,6 +31,14 @@ class StoreCreditNotes extends CoreRequest
     /**
      * Get the validation rules that apply to the request.
      *
+     * Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+     * 'invoice_id' => Rule::unique('credit_notes') used to reject a second
+     * credit note against the same invoice outright. Removed - an invoice
+     * legitimately supports multiple partial credit notes; duplicate
+     * submission is now handled by CreditNoteController::store()'s explicit
+     * idempotency token, and over-crediting by its own invoice-balance
+     * check (both, not a source-document uniqueness rule).
+     *
      * @return array
      */
     public function rules()
@@ -40,7 +48,7 @@ class StoreCreditNotes extends CoreRequest
             'issue_date' => 'required',
             'sub_total' => 'required',
             'total' => 'required',
-            'invoice_id' => Rule::unique('credit_notes'),
+            'invoice_id' => 'required',
         ];
 
         if (isset($this->adjustment_amount) && !is_null($this->adjustment_amount)) {

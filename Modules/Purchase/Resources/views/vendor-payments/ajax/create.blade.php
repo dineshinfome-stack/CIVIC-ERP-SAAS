@@ -12,6 +12,7 @@
 <div class="row">
     <div class="col-sm-12">
         <x-form id="save-vendor-payment-data-form">
+            <input type="hidden" name="idempotency_token" value="{{ $idempotencyToken ?? '' }}">
             <div class="add-client bg-white rounded">
                 <h4 class="mb-0 p-20 f-21 font-weight-normal  border-bottom-grey">
                     @lang('purchase::modules.vendorPayment.vendorPaymentDetails')</h4>

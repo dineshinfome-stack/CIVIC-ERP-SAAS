@@ -25,6 +25,7 @@ $addProductPermission = user()->permission('add_product');
     <hr class="m-0 border-top-grey">
     <!-- FORM START -->
     <x-form class="c-inv-form" id="saveInvoiceForm">
+        <input type="hidden" name="idempotency_token" value="{{ $idempotencyToken ?? '' }}">
         @if (isset($type) && $type == 'proposal')
             <input type="hidden" name="proposal_id" value="{{ $proposalId }}">
         @endif

@@ -106,6 +106,10 @@ class PaymentController extends AccountBaseController
         $this->addPermission = user()->permission('add_payments');
         abort_403(!in_array($this->addPermission, ['all', 'added']));
 
+        // Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md):
+        // see InvoiceController::create()'s matching comment.
+        $this->idempotencyToken = (string) \Illuminate\Support\Str::uuid();
+
         $this->pageTitle = __('modules.payments.addPayment');
         $this->viewBankAccountPermission = user()->permission('view_bankaccount');
 
@@ -201,29 +205,58 @@ class PaymentController extends AccountBaseController
         return view('payments.create', $this->data);
     }
 
+    /**
+     * Phase A Task 5 remediation (docs/erp/phase-a/idempotency-design.md),
+     * item 11: manual payment entry previously had no transaction, no
+     * idempotency key, and no protection against a double-click/
+     * double-submit creating two payment rows for the same invoice. The
+     * amount-exceeds-due check runs first, unwrapped, as a plain validation
+     * guard (unchanged behavior); the actual write is wrapped in
+     * IdempotencyService, keyed by the explicit `idempotency_token` minted
+     * by create() (required - resolveToken() throws
+     * IdempotencyTokenRequiredException, caught below, if it's missing or
+     * malformed, before any financial record is created) - an exact
+     * resubmission (same token) resolves to the original payment instead
+     * of creating a second one, and the employee-activity log entry only
+     * fires on the real create, not on a resolved duplicate.
+     *
+     * Item 5: the optional receipt attachment is staged to a stable local
+     * path BEFORE this transaction (no file/S3 write may happen inside a
+     * block Laravel may transparently retry on deadlock), and the actual
+     * upload is deferred to a durable queued job (UploadPaymentReceiptJob)
+     * tracked by an ExternalOperation row created inside the same
+     * transaction as the payment - see that job's class docblock. The
+     * payment is financially valid and complete independent of whether the
+     * attachment upload ever succeeds.
+     *
+     * Staged-file cleanup ownership (second remediation pass): this
+     * request's OWN staged file is deleted in the `finally` block for
+     * EVERY exit path that does not end with a committed ExternalOperation
+     * row owning it - a validation failure after staging, the idempotency
+     * callback beginning but its transaction rolling back (payment save
+     * throws, ExternalOperation create() throws, or a caught
+     * duplicate-key/deadlock retry that never reaches commit), an exact
+     * retry that resolves to an existing payment without running the
+     * callback at all, or resolveToken() rejecting the request outright.
+     * The ownership flag is deliberately set ONLY inside the
+     * DB::afterCommit() closure below, not merely when the callback starts
+     * running - DB::afterCommit() callbacks fire if and only if the
+     * transaction that registered them actually commits (never on
+     * rollback, and - per the retry contract already proven in Task 4/
+     * DocumentNumberService - only once even if the transaction internally
+     * retries), which is the exact guarantee "the payment and outbox
+     * transaction successfully committed" requires. A committed
+     * ExternalOperation row pointing at a missing staged file would be a
+     * worse bug than a leaked file, so ownership is never inferred from
+     * "this line of code ran," only from "this transaction is durably
+     * committed."
+     */
     public function store(StorePayment $request)
     {
-        $payment = new Payment();
-
-        if (!is_null($request->currency_id)) {
-            $payment->currency_id = $request->currency_id;
-        }
-        else {
-            $payment->currency_id = $this->company->currency_id;
-        }
-
-        if ($request->project_id != '') {
-            $project = Project::findOrFail($request->project_id);
-            $payment->project_id = $request->project_id;
-            $payment->currency_id = $project->currency_id;
-        }
+        $invoice = null;
 
         if ($request->invoice_id != '') {
             $invoice = Invoice::findOrFail($request->invoice_id);
-
-            $payment->project_id = $invoice->project_id;
-            $payment->invoice_id = $invoice->id;
-            $payment->currency_id = $invoice->currency->id;
 
             $tolerance = 0.01;
 
@@ -232,23 +265,118 @@ class PaymentController extends AccountBaseController
             }
         }
 
-        $payment->default_currency_id = company()->currency_id;
-        $payment->exchange_rate = $request->exchange_rate;
-        $payment->amount = round($request->amount, 2);
-        $payment->gateway = $request->gateway;
-        $payment->transaction_id = $request->transaction_id;
-        $payment->offline_method_id = $request->offline_methods;
-        $payment->paid_on = companyToYmd($request->paid_on);
+        $stagedReceipt = $request->hasFile('bill') ? $this->stagePaymentReceipt($request->file('bill')) : null;
+        $stagedFileOwnedByCommittedOperation = false;
 
-        $payment->remarks = $request->remarks;
+        try {
+            $paymentFingerprint = [
+                'invoice_id' => $request->invoice_id,
+                'project_id' => $request->project_id,
+                'amount' => round((float) $request->amount, 2),
+                'currency_id' => $request->currency_id,
+                'exchange_rate' => (string) $request->exchange_rate,
+                'gateway' => (string) $request->gateway,
+                'transaction_id' => (string) $request->transaction_id,
+                'offline_method_id' => $request->offline_methods,
+                'bank_account_id' => $request->bank_account_id,
+                'paid_on' => (string) $request->paid_on,
+                'remarks' => (string) $request->remarks,
+            ];
 
-        if ($request->hasFile('bill')) {
-            $payment->bill = Files::uploadLocalOrS3($request->bill, Payment::FILE_PATH);
+            $idempotencyService = app(\App\Services\IdempotencyService::class);
+
+            $response = $idempotencyService->handle(
+                company()->id,
+                'payment.store',
+                $idempotencyService->resolveToken($request),
+                $paymentFingerprint,
+                function () use ($request, $invoice, $stagedReceipt, &$stagedFileOwnedByCommittedOperation) {
+                    // Reset for this specific attempt - if IdempotencyService's
+                    // internal retry re-runs this closure after a deadlock
+                    // rolled the previous attempt back, that earlier
+                    // attempt's (rolled-back) progress must never be
+                    // mistaken for this attempt's.
+                    $stagedFileOwnedByCommittedOperation = false;
+
+                    $payment = new Payment();
+
+                    if (!is_null($request->currency_id)) {
+                        $payment->currency_id = $request->currency_id;
+                    }
+                    else {
+                        $payment->currency_id = $this->company->currency_id;
+                    }
+
+                    if ($request->project_id != '') {
+                        $project = Project::findOrFail($request->project_id);
+                        $payment->project_id = $request->project_id;
+                        $payment->currency_id = $project->currency_id;
+                    }
+
+                    if ($invoice) {
+                        $payment->project_id = $invoice->project_id;
+                        $payment->invoice_id = $invoice->id;
+                        $payment->currency_id = $invoice->currency->id;
+                    }
+
+                    $payment->default_currency_id = company()->currency_id;
+                    $payment->exchange_rate = $request->exchange_rate;
+                    $payment->amount = round($request->amount, 2);
+                    $payment->gateway = $request->gateway;
+                    $payment->transaction_id = $request->transaction_id;
+                    $payment->offline_method_id = $request->offline_methods;
+                    $payment->paid_on = companyToYmd($request->paid_on);
+
+                    $payment->remarks = $request->remarks;
+
+                    $payment->status = 'complete';
+                    $payment->bank_account_id = $request->bank_account_id;
+                    $payment->save();
+
+                    if ($stagedReceipt) {
+                        $operation = \App\Models\ExternalOperation::withoutGlobalScopes()->create([
+                            'company_id' => company()->id,
+                            'operation' => \App\Models\ExternalOperation::OPERATION_PAYMENT_RECEIPT_UPLOAD,
+                            'subject_type' => 'payment',
+                            'subject_id' => $payment->id,
+                            'status' => \App\Models\ExternalOperation::STATUS_PENDING,
+                            'payload' => $stagedReceipt,
+                            // Outbox-recovery correction (docs/erp/phase-a/outbox-recovery.md):
+                            // not eligible for RecoverExternalOperations until this grace
+                            // period elapses, so recovery can never race the ->afterCommit()
+                            // dispatch below.
+                            'available_at' => now()->addMinutes(\App\Models\ExternalOperation::RECOVERY_GRACE_MINUTES),
+                        ]);
+
+                        DB::afterCommit(function () use ($operation, &$stagedFileOwnedByCommittedOperation) {
+                            // Only reachable once this transaction has
+                            // actually committed - see this method's own
+                            // docblock for why the flag is set here and
+                            // nowhere earlier.
+                            $stagedFileOwnedByCommittedOperation = true;
+
+                            \App\Jobs\UploadPaymentReceiptJob::dispatch($operation->id)
+                                ->onConnection('database')
+                                ->afterCommit();
+                        });
+                    }
+
+                    if (user()) {
+                        self::createEmployeeActivity(user()->id, 'payment-created', $payment->id, 'payment');
+                    }
+
+                    return ['subject_type' => 'payment', 'subject_id' => $payment->id];
+                }
+            );
+        } catch (\App\Exceptions\IdempotencyTokenRequiredException $e) {
+            return Reply::error('A valid idempotency token is required.');
+        } catch (\App\Exceptions\IdempotencyConflictException $e) {
+            return Reply::error('Duplicate submission detected.');
+        } finally {
+            if ($stagedReceipt && !$stagedFileOwnedByCommittedOperation && is_file($stagedReceipt['staged_path'])) {
+                @unlink($stagedReceipt['staged_path']);
+            }
         }
-
-        $payment->status = 'complete';
-        $payment->bank_account_id = $request->bank_account_id;
-        $payment->save();
 
         $redirectUrl = urldecode($request->redirect_url);
 
@@ -256,11 +384,39 @@ class PaymentController extends AccountBaseController
             $redirectUrl = route('payments.index');
         }
 
-        if (user()) {
-            self::createEmployeeActivity(user()->id, 'payment-created', $payment->id, 'payment');
+        return Reply::successWithData(__('messages.recordSaved'), ['redirectUrl' => $redirectUrl]);
+    }
+
+    /**
+     * Phase A Task 5 remediation, item 5: stages an uploaded receipt to a
+     * stable local path (a queued job runs in a separate, later process -
+     * the original HTTP upload's temp file would already be gone by then),
+     * capturing everything needed to reconstruct it BEFORE move() (which
+     * physically relocates the file - the original UploadedFile is not
+     * safe to query afterward). Mirrors Modules\Purchase\Observers\
+     * PurchaseOrderObserver's identical staging step for item images.
+     */
+    private function stagePaymentReceipt(\Illuminate\Http\UploadedFile $file): array
+    {
+        $stagingDir = storage_path('app/payment-receipt-staging');
+
+        if (!is_dir($stagingDir)) {
+            mkdir($stagingDir, 0755, true);
         }
 
-        return Reply::successWithData(__('messages.recordSaved'), ['redirectUrl' => $redirectUrl]);
+        $originalName = $file->getClientOriginalName();
+        $mimeType = $file->getClientMimeType();
+        $size = $file->getSize();
+        $stagedName = \Illuminate\Support\Str::uuid() . '.' . $file->getClientOriginalExtension();
+
+        $file->move($stagingDir, $stagedName);
+
+        return [
+            'staged_path' => $stagingDir . DIRECTORY_SEPARATOR . $stagedName,
+            'original_name' => $originalName,
+            'mime_type' => $mimeType,
+            'size' => $size,
+        ];
     }
 
     public function destroy($id)

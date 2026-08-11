@@ -25,7 +25,17 @@ class PurchaseBillObserver
     public function created(PurchaseBill $bill)
     {
         if (!isRunningInConsoleOrSeeding()) {
-            event(new NewPurchaseBillEvent($bill));
+            // Phase A Task 4 item 5 (docs/erp/phase-a/posting-audit.md): was
+            // a synchronous event() call before the PurchaseOrder.
+            // billed_status update and history write below, all inside
+            // PurchaseBillController::store()'s retryable transaction (Task
+            // 0/1) - a confirmed live instance of the notification-before-
+            // writes risk from the posting audit. DB::afterCommit() defers
+            // it to fire exactly once, only after the whole transaction
+            // actually commits.
+            \Illuminate\Support\Facades\DB::afterCommit(function () use ($bill) {
+                event(new NewPurchaseBillEvent($bill));
+            });
         }
 
         if(request()->purchase_order_id)

@@ -38,6 +38,7 @@ use App\Models\PaymentGatewayCredentials;
 use App\Http\Requests\Stripe\StoreStripeDetail;
 use App\Models\BankAccount;
 use App\Helper\UserService;
+use App\Services\DocumentNumberService;
 
 class OrderController extends AccountBaseController
 {
@@ -235,21 +236,25 @@ class OrderController extends AccountBaseController
             }
         }
 
-        $order = new Order();
-        $order->client_id = $request->client_id ?: $id;
-        $order->project_id = $request->project_id;
-        $order->order_date = now()->format('Y-m-d');
-        $order->sub_total = round($request->sub_total, 2);
-        $order->total = round($request->total, 2);
-        $order->discount = is_null($request->discount_value) ? 0 : $request->discount_value;
-        $order->discount_type = $request->discount_type;
-        $order->status = $request->has('status') ? $request->status : 'pending';
-        $order->currency_id = $this->company->currency_id;
-        $order->note = trim_editor($request->note);
-        $order->show_shipping_address = (($request->has('shipping_address') && $request->shipping_address != '') ? 'yes' : 'no');
-        $order->company_address_id = $request->company_address_id ?: null;
-        $order->order_number = $request->order_number;
-        $order->save();
+        $order = DB::transaction(function () use ($request, $id) {
+            $order = new Order();
+            $order->client_id = $request->client_id ?: $id;
+            $order->project_id = $request->project_id;
+            $order->order_date = now()->format('Y-m-d');
+            $order->sub_total = round($request->sub_total, 2);
+            $order->total = round($request->total, 2);
+            $order->discount = is_null($request->discount_value) ? 0 : $request->discount_value;
+            $order->discount_type = $request->discount_type;
+            $order->status = $request->has('status') ? $request->status : 'pending';
+            $order->currency_id = $this->company->currency_id;
+            $order->note = trim_editor($request->note);
+            $order->show_shipping_address = (($request->has('shipping_address') && $request->shipping_address != '') ? 'yes' : 'no');
+            $order->company_address_id = $request->company_address_id ?: null;
+            $order->order_number = $this->resolveOrderNumber($request->order_number);
+            $order->save();
+
+            return $order;
+        }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
 
         // To add custom fields data
         if ($request->custom_fields_data) {
@@ -265,16 +270,26 @@ class OrderController extends AccountBaseController
 
 
         if ($request->has('status') && $request->status == 'completed') {
-            $clientId = $order->client_id;
-            // Notify client
-            $notifyUser = User::withoutGlobalScope(ActiveScope::class)->findOrFail($clientId);
+            $this->completeOrderAtomically($order, $request, 'completed');
 
-            if ($notifyUser) {
-                event(new NewOrderEvent($order, $notifyUser));
+            // Phase A Task 4 item 2: de-duplicated against
+            // App\Observers\OrderObserver::created()'s own, independent
+            // NewOrderEvent dispatch (fires during $order->save() above,
+            // inside the header-creation transaction, whenever
+            // request()->type == 'send' - a genuinely different trigger,
+            // "this order was sent," not "this order was completed"). Both
+            // conditions can be true on the same request; without this
+            // check the client would get the identical notification twice.
+            if ($request->type !== 'send') {
+                $clientId = $order->client_id;
+                $notifyUser = User::withoutGlobalScope(ActiveScope::class)->findOrFail($clientId);
+
+                if ($notifyUser) {
+                    \Illuminate\Support\Facades\DB::afterCommit(function () use ($order, $notifyUser) {
+                        event(new NewOrderEvent($order, $notifyUser));
+                    });
+                }
             }
-
-            $invoice = $this->makeOrderInvoice($order, $request);
-            $this->makePayment($order->total, $invoice, 'complete');
         }
 
 
@@ -283,6 +298,34 @@ class OrderController extends AccountBaseController
 
         return response(Reply::redirect(route('orders.show', $order->id), __('messages.recordSaved')))->withCookie(Cookie::forget('productDetails'));
 
+    }
+
+    /**
+     * Phase A numbering fix (docs/erp/phase-a/numbering-design.md): the create
+     * form always pre-fills a suggested order_number (computed for display
+     * only, never authoritative), which the browser then posts back - there is
+     * no way to distinguish "user left the suggestion untouched" from
+     * "user deliberately typed the exact same value" at the HTTP layer, so a
+     * genuinely different submitted value is still honored as a deliberate
+     * manual override (preserving existing behavior), now backed by
+     * orders_company_id_order_number_unique instead of no protection at all.
+     * The common case - nothing submitted, or the client echoed the
+     * (potentially stale) suggestion back - is resolved via the safe,
+     * row-locked allocator instead of trusting the client, closing the race
+     * condition documented in docs/erp/phase-a/numbering-audit.md. A manual
+     * override "burns" the allocated auto number rather than reusing it later
+     * - a normal, harmless cost of mixing manual and auto numbering.
+     */
+    private function resolveOrderNumber(?string $submitted): string
+    {
+        $allocation = app(DocumentNumberService::class)->allocate($this->company->id, DocumentNumberService::TYPE_SALES_ORDER);
+        $submitted = trim((string) $submitted);
+
+        if ($submitted !== '' && $submitted !== $allocation->formatted) {
+            return $submitted;
+        }
+
+        return $allocation->formatted;
     }
 
     public function addItem(Request $request)
@@ -477,8 +520,7 @@ class OrderController extends AccountBaseController
         }
 
         if ($request->has('status') && $request->status == 'completed' && !$order->invoice) {
-            $invoice = $this->makeOrderInvoice($order, $request);
-            $this->makePayment($order->total, $invoice, 'complete');
+            $this->completeOrderAtomically($order, $request, 'completed');
         }
 
         return Reply::redirect(route('orders.index'), __('messages.updateSuccess'));
@@ -699,19 +741,36 @@ class OrderController extends AccountBaseController
 
         if (!$order->invoice) {
             /* Step2 - make an invoice related to recently paid order_id */
-            $invoice = new Invoice();
-            $invoice->order_id = $orderId;
-            $invoice->client_id = $order->client_id;
-            $invoice->sub_total = $order->sub_total;
-            $invoice->total = $order->total;
-            $invoice->currency_id = $order->currency_id;
-            $invoice->status = 'paid';
-            $invoice->note = trim_editor($order->note);
-            $invoice->issue_date = now();
-            $invoice->send_status = 1;
-            $invoice->invoice_number = Invoice::lastInvoiceNumber() + 1;
-            $invoice->due_amount = 0;
-            $invoice->save();
+            // Phase A Task 1: was Invoice::lastInvoiceNumber() + 1 with no
+            // $companyId argument or company_id assignment at all - fixed to
+            // pass $order->company_id explicitly (the same tenant-scoping gap
+            // class Phase 0 fixed in PublicUrlController::estimateAccept())
+            // and to allocate+save inside one caller-owned, retry-attempted
+            // transaction - see App\Services\DocumentNumberService's class
+            // docblock RETRY CONTRACT.
+            $invoice = \Illuminate\Support\Facades\DB::transaction(function () use ($orderId, $order) {
+                $invoice = new Invoice();
+                $invoice->order_id = $orderId;
+                $invoice->company_id = $order->company_id;
+                $invoice->client_id = $order->client_id;
+                $invoice->sub_total = $order->sub_total;
+                $invoice->total = $order->total;
+                $invoice->currency_id = $order->currency_id;
+                $invoice->status = 'paid';
+                $invoice->note = trim_editor($order->note);
+                $invoice->issue_date = now();
+                $invoice->send_status = 1;
+
+                $allocation = app(\App\Services\DocumentNumberService::class)->allocate(
+                    $order->company_id,
+                    \App\Services\DocumentNumberService::TYPE_INVOICE
+                );
+                $invoice->invoice_number = $allocation->formatted;
+                $invoice->due_amount = 0;
+                $invoice->save();
+
+                return $invoice;
+            }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
 
             /* Make invoice items */
             $orderItems = OrderItems::where('order_id', $order->id)->get();
@@ -767,112 +826,149 @@ class OrderController extends AccountBaseController
         $order = Order::findOrFail($request->orderId);
 
         if ($request->status == 'completed') {
-            $invoice = $this->makeOrderInvoice($order, $request);
-            $this->makePayment($order->total, $invoice, 'complete');
-            Invoice::where('order_id', $request->orderId)->update(['status' => 'paid']);
-        }
+            // Phase A Task 4 item 2: completeOrderAtomically() sets and
+            // saves the order's own status ('completed') as part of its one
+            // transaction - the standalone Invoice::where(...)->update(...)
+            // that used to run here is now redundant (the method already
+            // sets the invoice's status to 'paid' in both the new-invoice
+            // and reuse-existing-invoice branches) and has been removed.
+            $this->completeOrderAtomically($order, $request, 'completed');
+        } else {
+            /** @phpstan-ignore-next-line */
+            if ($request->status == 'refunded' && $order->invoice && !$order->invoice->credit_note && $order->status == 'completed') {
+                $this->createCreditNote($order->invoice);
+            }
 
-        /** @phpstan-ignore-next-line */
-        if ($request->status == 'refunded' && $order->invoice && !$order->invoice->credit_note && $order->status == 'completed') {
-            $this->createCreditNote($order->invoice);
+            $order->status = $request->status;
+            $order->save();
         }
-
-        $order->status = $request->status;
-        $order->save();
 
         return Reply::success(__('messages.orderStatusChanged'));
     }
 
-    public function makeOrderInvoice($order, $request)
+    /**
+     * Phase A Task 4 item 2 (docs/erp/phase-a/posting-audit.md): replaces the
+     * three previously-independent, unwrapped steps
+     * (makeOrderInvoice()+makePayment(), called identically from store(),
+     * update(), and changeStatus()) with one transaction per completion
+     * attempt. The order row is locked FIRST - both the existing-invoice
+     * guard and the status write happen under that lock, so two concurrent
+     * completion requests for the SAME order can never both create an
+     * invoice or both believe no payment exists yet.
+     *
+     * allocate() participates safely in this transaction (it never owns its
+     * own retry boundary - see App\Services\DocumentNumberService's class
+     * docblock RETRY CONTRACT); this method's own $attempts argument is what
+     * owns the retry boundary for the whole completion, matching the pattern
+     * already used for header creation elsewhere in this controller.
+     *
+     * payments.idempotency_key (Phase A Task 4 migration) makes the
+     * automatic payment itself safe against being duplicated even by a
+     * caller that (mistakenly, or via a retried transaction) calls this
+     * method twice for the same order - a real, database-enforced backstop,
+     * not just the row lock.
+     */
+    private function completeOrderAtomically(Order $order, Request $request, string $newStatus): Invoice
     {
-        if ($order->invoice) {
-            /** @phpstan-ignore-next-line */
-            $order->invoice->status = 'paid';
-            $order->push();
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($order, $request, $newStatus) {
+            $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->firstOrFail();
 
-            return $order->invoice;
-        }
+            if ($lockedOrder->invoice) {
+                /** @phpstan-ignore-next-line */
+                $invoice = $lockedOrder->invoice;
+                $invoice->status = 'paid';
+                $invoice->save();
+            } else {
+                $userId = UserService::getUserId();
 
-        $id = UserService::getUserId();
+                $invoice = new Invoice();
+                $invoice->order_id = $lockedOrder->id;
+                $invoice->company_id = $lockedOrder->company_id;
+                $invoice->client_id = $lockedOrder->client_id;
+                $invoice->project_id = $lockedOrder->project_id;
+                $invoice->sub_total = $lockedOrder->sub_total;
+                $invoice->discount = $lockedOrder->discount;
+                $invoice->discount_type = $lockedOrder->discount_type;
+                $invoice->total = $lockedOrder->total;
+                $invoice->currency_id = $lockedOrder->currency_id;
+                $invoice->status = 'paid';
+                $invoice->note = trim_editor($lockedOrder->note);
+                $invoice->issue_date = now();
+                $invoice->send_status = 1;
 
-        $invoice = new Invoice();
-        $invoice->order_id = $order->id;
-        $invoice->client_id = $order->client_id;
-        $invoice->project_id = $order->project_id;
-        $invoice->sub_total = $order->sub_total;
-        $invoice->discount = $order->discount;
-        $invoice->discount_type = $order->discount_type;
-        $invoice->total = $order->total;
-        $invoice->currency_id = $order->currency_id;
-        $invoice->status = 'paid';
-        $invoice->note = trim_editor($order->note);
-        $invoice->issue_date = now();
-        $invoice->send_status = 1;
-        $invoice->invoice_number = Invoice::lastInvoiceNumber() + 1;
-        $invoice->due_amount = 0;
-        $invoice->hash = md5(microtime());
-        $invoice->added_by = user() ? $id : null;
-        $invoice->bank_account_id = $request->bank_account_id;
-        $invoice->save();
+                $allocation = app(\App\Services\DocumentNumberService::class)->allocate(
+                    $lockedOrder->company_id,
+                    \App\Services\DocumentNumberService::TYPE_INVOICE
+                );
+                $invoice->invoice_number = $allocation->formatted;
+                $invoice->due_amount = 0;
+                $invoice->hash = md5(microtime());
+                $invoice->added_by = user() ? $userId : null;
+                $invoice->bank_account_id = $request->bank_account_id;
+                $invoice->save();
 
-        if (request()->item_name) {
-            return $invoice;
-        }
+                // Preserves the pre-existing condition exactly: when the
+                // triggering request already carries item_name (the order's
+                // own create/update form), invoice items are left to the
+                // observer path and this method does not duplicate them.
+                if (!request()->item_name) {
+                    $orderItems = OrderItems::where('order_id', $lockedOrder->id)->get();
 
-        // BELOW DATA to invoiceItems is stored from observer
+                    foreach ($orderItems as $item) {
+                        $invoiceItem = new InvoiceItems();
+                        $invoiceItem->invoice_id = $invoice->id;
+                        $invoiceItem->item_name = $item->item_name;
+                        $invoiceItem->item_summary = $item->item_summary;
+                        $invoiceItem->type = 'item';
+                        $invoiceItem->quantity = $item->quantity;
+                        $invoiceItem->unit_price = $item->unit_price;
+                        $invoiceItem->amount = $item->amount;
+                        $invoiceItem->taxes = $item->taxes;
+                        $invoiceItem->product_id = $item->product_id;
+                        $invoiceItem->unit_id = $item->unit_id;
+                        $invoiceItem->saveQuietly();
 
-        /* Make invoice items */
-        $orderItems = OrderItems::where('order_id', $order->id)->get();
+                        if (isset($item->orderItemImage)) {
+                            $invoiceItemImage = new InvoiceItemImage();
+                            $invoiceItemImage->invoice_item_id = $invoiceItem->id;
+                            $invoiceItemImage->external_link = $item->orderItemImage->external_link;
+                            $invoiceItemImage->save();
+                        }
+                    }
 
-        foreach ($orderItems as $item) {
-            $invoiceItem = new InvoiceItems();
-            $invoiceItem->invoice_id = $invoice->id;
-            $invoiceItem->item_name = $item->item_name;
-            $invoiceItem->item_summary = $item->item_summary;
-            $invoiceItem->type = 'item';
-            $invoiceItem->quantity = $item->quantity;
-            $invoiceItem->unit_price = $item->unit_price;
-            $invoiceItem->amount = $item->amount;
-            $invoiceItem->taxes = $item->taxes;
-            $invoiceItem->product_id = $item->product_id;
-            $invoiceItem->unit_id = $item->unit_id;
-            $invoiceItem->saveQuietly();
-
-            // Save invoice item image
-            if (isset($item->orderItemImage)) {
-                $invoiceItemImage = new InvoiceItemImage();
-                $invoiceItemImage->invoice_item_id = $invoiceItem->id;
-                $invoiceItemImage->external_link = $item->orderItemImage->external_link;
-                $invoiceItemImage->save();
+                    $notifyUser = User::withoutGlobalScope(ActiveScope::class)->findOrFail($lockedOrder->client_id);
+                    \Illuminate\Support\Facades\DB::afterCommit(function () use ($invoice, $notifyUser) {
+                        event(new NewInvoiceEvent($invoice, $notifyUser));
+                    });
+                }
             }
 
-        }
+            // The automatic, order-completion-triggered payment - narrow,
+            // deterministic idempotency_key (not order_id/gateway alone,
+            // which are shared by every other kind of payment this app
+            // records) so this specific payment can never be duplicated,
+            // per docs/erp/phase-a/posting-audit.md item 2.
+            $idempotencyKey = 'order-completion:' . $lockedOrder->id;
+            $payment = Payment::where('idempotency_key', $idempotencyKey)->first() ?? new Payment();
+            $payment->idempotency_key = $idempotencyKey;
+            $payment->project_id = $invoice->project_id;
+            $payment->invoice_id = $invoice->id;
+            $payment->order_id = $invoice->order_id;
+            $payment->gateway = 'Offline';
+            $payment->currency_id = $invoice->currency_id;
+            $payment->amount = $lockedOrder->total;
+            $payment->paid_on = now();
+            $payment->status = 'complete';
+            $payment->bank_account_id = $invoice->bank_account_id;
+            $payment->save();
 
-        $notifyUser = User::withoutGlobalScope(ActiveScope::class)->findOrFail($order->client_id);
-        event(new NewInvoiceEvent($invoice, $notifyUser));
+            if ($lockedOrder->status !== $newStatus) {
+                $lockedOrder->status = $newStatus;
+                $lockedOrder->save();
+            }
 
-        return $invoice;
-    }
-
-    public function makePayment($amount, $invoice, $status = 'pending', $transactionId = null, $gateway = 'Offline')
-    {
-        $payment = Payment::where('invoice_id', $invoice->id)->first();
-
-        $payment = ($payment && $transactionId) ? $payment : new Payment();
-        $payment->project_id = $invoice->project_id;
-        $payment->invoice_id = $invoice->id;
-        $payment->order_id = $invoice->order_id;
-        $payment->gateway = $gateway;
-        $payment->transaction_id = $transactionId;
-        $payment->event_id = $transactionId;
-        $payment->currency_id = $invoice->currency_id;
-        $payment->amount = $amount;
-        $payment->paid_on = now();
-        $payment->status = $status;
-        $payment->bank_account_id = $invoice->bank_account_id;
-        $payment->save();
-
-        return $payment;
+            return $invoice;
+        }, \App\Services\DocumentNumberService::RECOMMENDED_RETRY_ATTEMPTS);
     }
 
     public function createCreditNote($invoice)
@@ -891,9 +987,16 @@ class OrderController extends AccountBaseController
 
         $creditNote = new CreditNotes();
 
+        // Phase A numbering fix (docs/erp/phase-a/numbering-design.md): this was
+        // CreditNotes::count()+1 - a different, even less safe generator than
+        // CreditNoteController::store()'s own (a plain row count, not even a
+        // MAX-based read), and with no client input to preserve as a manual
+        // override, so this call site always uses the safe allocator directly.
+        $creditNoteAllocation = app(DocumentNumberService::class)->allocate($invoice->company_id, DocumentNumberService::TYPE_CREDIT_NOTE);
+
         $creditNote->project_id = ($invoice->project_id) ? $invoice->project_id : null;
         $creditNote->client_id = $clientId;
-        $creditNote->cn_number = CreditNotes::count() + 1;
+        $creditNote->cn_number = $creditNoteAllocation->formatted;
         $creditNote->invoice_id = $invoice->id;
         $creditNote->issue_date = now()->format(company()->date_format);
         $creditNote->sub_total = round($invoice->sub_total, 2);

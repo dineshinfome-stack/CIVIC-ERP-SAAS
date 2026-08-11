@@ -183,19 +183,29 @@ class InvoiceObserver
                 }
             }
 
-            // Add event to google calendar
+            // Phase A Task 4 item 8 (docs/erp/phase-a/posting-audit.md),
+            // durability revised per the Task 4 remediation review point 3:
+            // both the Google Calendar event creation and the QuickBooks
+            // invoice push are external network calls that used to run
+            // synchronously here, inside InvoiceController::store()'s
+            // retryable transaction - an uncaught exception from either one
+            // (neither call was wrapped in try/catch before the original
+            // item 8 fix) would roll back an otherwise-valid, already-
+            // numbered invoice, and a deadlock-triggered retry could fire
+            // either call twice. A plain DB::afterCommit() closure (the
+            // original item 8 fix) only lives in process memory - a crash
+            // between the transaction committing and the closure running
+            // would silently lose the sync forever. dispatchExternalSyncJobs()
+            // records a durable ExternalOperation row inside this same
+            // transaction, then dispatches a real queued job
+            // (->afterCommit(), 'database' connection, survives a process
+            // crash, auto-retried by this app's existing scheduled
+            // `queue:work database` worker) instead.
             if (request()->type && (request()->type == 'send' || request()->type == 'mark_as_send')) {
-                if (!is_null($invoice->due_date)) {
-                    $invoice->event_id = $this->googleCalendarEvent($invoice);
-                }
+                $shouldSyncCalendar = !is_null($invoice->due_date);
+                $shouldSyncQuickbooks = quickbooks_setting()->status && quickbooks_setting()->access_token != '';
 
-                if (quickbooks_setting()->status && quickbooks_setting()->access_token != '') {
-                    $quickBooks = new QuickbookController();
-                    $qbInvoiceId = $quickBooks->createInvoice($invoice);
-
-                    $invoice->quickbooks_invoice_id = $qbInvoiceId;
-                    $invoice->saveQuietly();
-                }
+                $this->dispatchExternalSyncJobs($invoice, $shouldSyncCalendar, $shouldSyncQuickbooks);
             }
 
             if (is_null($invoice->company_address_id)) {
@@ -246,11 +256,12 @@ class InvoiceObserver
                 }
             }
 
-            // Update event to google calendar
-            if ($invoice && !is_null($invoice->due_date)) {
-                $invoice->event_id = $this->googleCalendarEvent($invoice);
-            }
-
+            // Phase A Task 4 item 8 (docs/erp/phase-a/posting-audit.md): the
+            // Google Calendar sync used to happen here, synchronously,
+            // inside the invoice-update transaction - moved to updated() +
+            // DB::afterCommit() below (needs the invoice's post-update id
+            // and due_date to be final, and must not run before the
+            // transaction has actually committed).
         }
 
     }
@@ -392,13 +403,101 @@ class InvoiceObserver
             $clientPayment->save();
         }
 
-        if (!is_null($invoice->quickbooks_invoice_id)) {
-            if (quickbooks_setting()->status && quickbooks_setting()->access_token != '') {
-                $quickBooks = new QuickbookController();
-                $quickBooks->updateInvoice($invoice);
+        // Phase A Task 4 item 8 (docs/erp/phase-a/posting-audit.md),
+        // durability revised per the Task 4 remediation review point 3 -
+        // see the matching comment in created() for the full rationale.
+        if (!isRunningInConsoleOrSeeding() && !is_null($invoice->due_date)) {
+            $this->dispatchExternalSyncJobs($invoice, true, false);
+        }
+
+        if (!is_null($invoice->quickbooks_invoice_id) && quickbooks_setting()->status && quickbooks_setting()->access_token != '') {
+            $this->dispatchExternalSyncJobs($invoice, false, true);
+        }
+
+    }
+
+    /**
+     * Phase A Task 4 remediation review point 3: creates a durable
+     * ExternalOperation row (inside the same transaction as the invoice
+     * write it belongs to - see the 2026_08_10_170001 migration's docblock
+     * for why that ordering matters) for whichever sync(s) are requested,
+     * then dispatches the corresponding job with ->afterCommit() onto the
+     * 'database' queue connection. Shared by created() and updated() so
+     * both the create-triggered and update-triggered sync paths get the
+     * same durability/idempotency guarantees.
+     *
+     * unique(company_id, operation, subject_type, subject_id) on
+     * external_operations means a second dispatchExternalSyncJobs() call
+     * for the same invoice (e.g. two edits in quick succession) resolves to
+     * the SAME row via updateOrCreate() rather than creating a second
+     * tracking row or a second queued job once the first is already
+     * pending/succeeded.
+     */
+    private function dispatchExternalSyncJobs(Invoice $invoice, bool $syncCalendar, bool $syncQuickbooks): void
+    {
+        if ($syncCalendar) {
+            $operation = \App\Models\ExternalOperation::withoutGlobalScopes()->firstOrCreate(
+                [
+                    'company_id' => $invoice->company_id,
+                    'operation' => \App\Models\ExternalOperation::OPERATION_INVOICE_CALENDAR_SYNC,
+                    'subject_type' => 'invoice',
+                    'subject_id' => $invoice->id,
+                ],
+                [
+                    'status' => \App\Models\ExternalOperation::STATUS_PENDING,
+                    // Outbox-recovery correction (docs/erp/phase-a/outbox-recovery.md):
+                    // not eligible for RecoverExternalOperations until this grace period
+                    // elapses, so recovery can never race the ->afterCommit() dispatch
+                    // immediately below. Only applies on the create branch of
+                    // firstOrCreate() - an existing row found here keeps whatever
+                    // available_at/recovery_attempts backoff state it already has.
+                    'available_at' => now()->addMinutes(\App\Models\ExternalOperation::RECOVERY_GRACE_MINUTES),
+                ]
+            );
+
+            if ($operation->status !== \App\Models\ExternalOperation::STATUS_SUCCEEDED) {
+                \App\Jobs\SyncInvoiceCalendarJob::dispatch($operation->id, $invoice->id)
+                    ->onConnection('database')
+                    ->afterCommit();
             }
         }
 
+        if ($syncQuickbooks) {
+            $operation = \App\Models\ExternalOperation::withoutGlobalScopes()->firstOrCreate(
+                [
+                    'company_id' => $invoice->company_id,
+                    'operation' => \App\Models\ExternalOperation::OPERATION_INVOICE_QUICKBOOKS_SYNC,
+                    'subject_type' => 'invoice',
+                    'subject_id' => $invoice->id,
+                ],
+                [
+                    'status' => \App\Models\ExternalOperation::STATUS_PENDING,
+                    'available_at' => now()->addMinutes(\App\Models\ExternalOperation::RECOVERY_GRACE_MINUTES),
+                ]
+            );
+
+            // QuickBooks sync (unlike calendar sync, which is naturally
+            // idempotent via patch-vs-insert on event_id) is dispatched
+            // again on every update, not just the first sync - the
+            // operation row is reset to pending each time so
+            // SyncInvoiceQuickBooksJob's own status short-circuit does not
+            // suppress the legitimate follow-up "push my latest changes"
+            // sync that updated() triggers. Also re-arms the recovery grace
+            // period and resets recovery_attempts - this is, from recovery's
+            // point of view, a brand new attempt cycle, not a continuation
+            // of whatever backoff state the previous (already-succeeded)
+            // cycle left behind.
+            if ($operation->wasRecentlyCreated === false && $operation->status === \App\Models\ExternalOperation::STATUS_SUCCEEDED) {
+                $operation->status = \App\Models\ExternalOperation::STATUS_PENDING;
+                $operation->available_at = now()->addMinutes(\App\Models\ExternalOperation::RECOVERY_GRACE_MINUTES);
+                $operation->recovery_attempts = 0;
+                $operation->save();
+            }
+
+            \App\Jobs\SyncInvoiceQuickBooksJob::dispatch($operation->id, $invoice->id)
+                ->onConnection('database')
+                ->afterCommit();
+        }
     }
 
     public function deleting(Invoice $invoice)
@@ -463,7 +562,12 @@ class InvoiceObserver
         }
     }
 
-    protected function googleCalendarEvent($event)
+    /**
+     * Phase A Task 4 remediation review point 3: made public (was
+     * protected) so App\Jobs\SyncInvoiceCalendarJob - a queued job, not a
+     * subclass - can call it directly. No behavior change.
+     */
+    public function googleCalendarEvent($event)
     {
         $module = GoogleCalendarModule::first();
 
