@@ -77,6 +77,7 @@ class DocumentNumberService
     public const TYPE_PURCHASE_ORDER = 'purchase_order';
     public const TYPE_PURCHASE_BILL = 'purchase_bill';
     public const TYPE_VENDOR_CREDIT = 'vendor_credit';
+    public const TYPE_ESTIMATE = 'estimate';
 
     /**
      * The retry-attempt count callers should pass as the second argument to
@@ -105,6 +106,13 @@ class DocumentNumberService
         self::TYPE_PURCHASE_ORDER => ['table' => 'purchase_orders', 'column' => 'purchase_order_number'],
         self::TYPE_PURCHASE_BILL => ['table' => 'purchase_bills', 'column' => 'purchase_bill_number'],
         self::TYPE_VENDOR_CREDIT => ['table' => 'purchase_vendor_credits', 'column' => 'credit_note_no'],
+        // Phase A.1: estimates has no soft-delete (no deleted_at column, confirmed
+        // live via SHOW COLUMNS) - EstimateController::destroy() hard-deletes. This
+        // raw DB::table() query does not need a withTrashed()-style concern the way
+        // credit_notes' own legacy source does; a hard-deleted row is simply gone,
+        // and since this MAX() only ever moves forward (never re-derived downward),
+        // a deleted row's number is never reissued regardless.
+        self::TYPE_ESTIMATE => ['table' => 'estimates', 'column' => 'original_estimate_number'],
     ];
 
     public function allocate(int $companyId, string $documentType, string $series = self::DEFAULT_SERIES): DocumentNumberAllocation
@@ -215,6 +223,8 @@ class DocumentNumberService
                 // purchase_settings.vendor_credit_number_seprator column - not a
                 // typo introduced here, preserving the existing schema as-is.
                 return $this->formatPurchase($number, $this->purchaseSettingFor($companyId), 'vendor_credit_prefix', 'vendor_credit_number_seprator', 'vendor_credit_number_digit');
+            case self::TYPE_ESTIMATE:
+                return NumberFormat::estimate((string) $number, $this->invoiceSettingFor($companyId));
         }
 
         // Unreachable given assertKnownDocumentType() runs first in allocate(),

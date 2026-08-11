@@ -322,4 +322,91 @@ class TenantScopedUniqueConstraintsTest extends TestCase
             'updated_at' => now(),
         ]);
     }
+
+    // --- estimates.(company_id, estimate_number) - Phase A.1
+    // (docs/erp/phase-a1/estimate-numbering-audit.md "Headline correction"):
+    // this constraint already existed before Phase A.1 (added by
+    // 2022_09_01_000000_add_company_id_in_all_table.php, predating Phase A
+    // entirely) - these tests prove its actual live behavior directly
+    // against the schema, the same way this file already does for every
+    // other tenant-scoped constraint, rather than just trusting the
+    // corrected documentation.
+
+    private function baseEstimateAttributes(int $companyId, string $estimateNumber): array
+    {
+        return [
+            'company_id' => $companyId,
+            'client_id' => $this->admin->id,
+            'estimate_number' => $estimateNumber,
+            'original_estimate_number' => $estimateNumber,
+            'valid_till' => now()->addDays(30)->toDateString(),
+            'sub_total' => 100,
+            'discount' => 0,
+            'discount_type' => 'fixed',
+            'total' => 100,
+            'status' => 'waiting',
+            'send_status' => 0,
+            'calculate_tax' => 'after_discount',
+            'hash' => md5(microtime() . uniqid()),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ];
+    }
+
+    public function test_two_companies_can_each_use_the_same_estimate_number(): void
+    {
+        $companyB = $this->makeCompanyB();
+        $number = 'TENANT-SHARED-EST-' . uniqid();
+
+        DB::table('estimates')->insert($this->baseEstimateAttributes($this->companyAId, $number));
+
+        // Must NOT throw - the whole point of a composite (company_id,
+        // estimate_number) constraint.
+        DB::table('estimates')->insert($this->baseEstimateAttributes($companyB->id, $number));
+
+        $this->assertSame(1, Estimate::withoutGlobalScopes()->where('company_id', $this->companyAId)->where('estimate_number', $number)->count());
+        $this->assertSame(1, Estimate::withoutGlobalScopes()->where('company_id', $companyB->id)->where('estimate_number', $number)->count());
+    }
+
+    public function test_the_same_company_still_cannot_duplicate_an_estimate_number(): void
+    {
+        $number = 'TENANT-DUP-EST-' . uniqid();
+
+        DB::table('estimates')->insert($this->baseEstimateAttributes($this->companyAId, $number));
+
+        $this->expectException(\Illuminate\Database\QueryException::class);
+
+        DB::table('estimates')->insert($this->baseEstimateAttributes($this->companyAId, $number));
+    }
+
+    /**
+     * Task 5 requirement: "no unnecessary estimate-index migration exists" /
+     * "the existing company-scoped index remains present through fresh
+     * migration/rebuild" - Phase A.1 added no migration for this constraint
+     * (it was already correct), so this simply confirms, by direct schema
+     * inspection, that the index this whole test class exercises above is
+     * exactly the one already-existing composite constraint - not a
+     * Phase-A.1-introduced one, and not accidentally duplicated by one.
+     */
+    public function test_no_unnecessary_estimate_number_migration_exists_and_the_existing_composite_index_is_the_only_one(): void
+    {
+        $uniqueIndexes = collect(DB::select('SHOW INDEX FROM estimates WHERE Non_unique = 0'))
+            ->pluck('Key_name')
+            ->unique()
+            ->values();
+
+        $this->assertSame(
+            ['PRIMARY', 'estimates_estimate_number_company_id_unique'],
+            $uniqueIndexes->sort()->values()->all(),
+            'Exactly one unique index besides PRIMARY should exist on estimates - the pre-existing composite constraint, not a new Phase A.1 one and not a duplicate of it.'
+        );
+
+        $columns = collect(DB::select("SHOW INDEX FROM estimates WHERE Key_name = 'estimates_estimate_number_company_id_unique'"))
+            ->pluck('Column_name')
+            ->sort()
+            ->values()
+            ->all();
+
+        $this->assertSame(['company_id', 'estimate_number'], $columns);
+    }
 }

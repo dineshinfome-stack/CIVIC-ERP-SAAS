@@ -27,16 +27,37 @@
             <div class="col-md-6 col-lg-4">
                 <div class="form-group mb-4">
                     <label class="f-14 text-dark-grey mb-12 " for="usr">@lang('modules.estimates.estimatesNumber')</label>
+                    {{--
+                        Phase A.1 (docs/erp/phase-a1/estimate-numbering-audit.md,
+                        migration-plan.md): number_mode is the explicit
+                        automatic/manual contract StoreEstimate validates
+                        server-side - is_numeric($estimate_number) is no longer
+                        used to infer intent, since this field is a plain,
+                        always-editable text input and a user can legitimately
+                        type a genuine numeric MANUAL value. Default is
+                        'automatic': the value shown below is only ever a
+                        non-binding preview of what the next number would be
+                        right now - the actual submission ignores it entirely
+                        and allocates fresh, inside the posting transaction.
+                        Toggling "Enter manually" is the only way to make the
+                        text field's value authoritative.
+                    --}}
+                    <input type="hidden" name="number_mode" id="number_mode" value="automatic">
+                    <div class="custom-control custom-switch mb-2">
+                        <input type="checkbox" class="custom-control-input" id="manual_estimate_number_toggle">
+                        <label class="custom-control-label f-13" for="manual_estimate_number_toggle">@lang('modules.estimates.enterNumberManually')</label>
+                    </div>
                     <div class="input-group">
                         <div class="input-group-prepend  height-35 ">
                             <span class="input-group-text border-grey f-15 bg-additional-grey px-3 text-dark"
                                 id="basic-addon1">{{ $invoiceSetting->estimate_prefix }}{{ $invoiceSetting->estimate_number_separator }}{{ $zero }}</span>
                         </div>
                         <input type="text" name="estimate_number" id="estimate_number"
-                            class="form-control height-35 f-15"
+                            class="form-control height-35 f-15" readonly
                             value="@if (is_null($lastEstimate)) 1 @else{{ $lastEstimate }} @endif"
                             placeholder="0019" aria-label="0019" aria-describedby="basic-addon1">
                     </div>
+                    <small class="text-muted f-12" id="estimate_number_hint">@lang('modules.estimates.autoNumberHint')</small>
                 </div>
             </div>
             <!-- INVOICE NUMBER END -->
@@ -745,6 +766,29 @@
     });
 
     $(document).ready(function() {
+
+        // Phase A.1 (docs/erp/phase-a1/estimate-numbering-audit.md): explicit
+        // automatic/manual number_mode contract - see this field's own inline
+        // comment above for why is_numeric() inference was removed. The
+        // #estimate_number input's value is never itself the source of truth
+        // for intent; only this toggle's state (mirrored into the #number_mode
+        // hidden field) is.
+        (function() {
+            var $toggle = $('#manual_estimate_number_toggle');
+            var $numberMode = $('#number_mode');
+            var $numberField = $('#estimate_number');
+            var suggestedValue = $numberField.val();
+
+            $toggle.on('change', function() {
+                if (this.checked) {
+                    $numberMode.val('manual');
+                    $numberField.prop('readonly', false).val('').focus();
+                } else {
+                    $numberMode.val('automatic');
+                    $numberField.prop('readonly', true).val(suggestedValue);
+                }
+            });
+        })();
 
         $('.toggle-product-category').click(function() {
             $('.product-category-filter').toggleClass('d-none');

@@ -1074,6 +1074,8 @@ return array(
         'convertEstimateTitle' => 'Convert Estimate To Invoice',
         'convertInvoiceTitle' => 'CONVERT INVOICE TO CREDIT NOTE',
         'estimatesNumber' => 'Estimate Number',
+        'enterNumberManually' => 'Enter number manually',
+        'autoNumberHint' => 'This number will be generated automatically when saved.',
         'signatureAndConfirmation' => 'Signature & Confirmation Of Identity',
         'cpatureAndConfirmation' => 'Signature & Confirmation Of Identity',
         'firstName' => 'First Name',

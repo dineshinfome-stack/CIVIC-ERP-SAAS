@@ -206,7 +206,7 @@ use Shanmuga\LaravelEntrust\Traits\LaravelEntrustUserTrait;
  * @method static Builder|User whereCountryPhonecode($value)
  * @mixin \Eloquent
  */
-class User extends BaseModel
+class User extends BaseModel implements AuthenticatableContract
 {
 
     use Notifiable, LaravelEntrustUserTrait, Authenticatable, Authorizable, CanResetPassword, HasFactory, TwoFactorAuthenticatable;
