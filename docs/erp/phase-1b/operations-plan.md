@@ -1,0 +1,57 @@
+# Phase 1B — Operational Tooling Plan
+
+> **IMPLEMENTATION STATUS: IMPLEMENTED.** `app/Services/InventoryReconciliationService.php` (the shared locked drift-detection/repair path) plus three artisan commands: `app/Console/Commands/ReconcileInventory.php` (`inventory:reconcile`), `RebuildStockPosition.php` (`inventory:rebuild-position`), `InspectStockPostings.php` (`inventory:inspect-postings`). All three registered and confirmed via `php artisan list inventory`. Implemented exactly as designed — the three-pass locked repair sequence (detect read-only → lock/recompute/write/reverify per identity → report), the all-flags-required guard on `rebuild-position`, and the at-least-one-filter guard on `inspect-postings` all match this document precisely. Verified via 7 sequential tests (`tests/Feature/Inventory/InventoryReconciliationServiceTest.php`) and 2 real multi-process concurrency tests proving posting-vs-repair serialization and non-interference across unrelated identities (`tests/Feature/Inventory/StockLedgerConcurrencyTest.php`). No design change was needed during implementation.
+
+Proposed only. Nothing in this document is implemented in Stage 1 — no command class, no test, exists yet. Scoped strictly to the three Phase 1B-relevant tools identified in `docs/erp/phase-1/operations-plan.md`; that document's other tools (`inventory:pending-review`, `inventory:convert-legacy-stock`, and pending-review lifecycle-gate surfacing) are Phase 1C tooling tied to the legacy-conversion workflow and are explicitly excluded here, not overlooked.
+
+**No ledger-editing command exists anywhere in this plan.** Every tool below either only reads `stock_movements` or only writes `stock_positions`/`stock_bin_positions` — none has any code path capable of calling `Tests\Support\LedgerMaintenanceMode` or otherwise touching the ledger's immutability bypass. Correcting a mistake recorded in the ledger has exactly one supported path in this design: `InventoryPostingService::reverse()`, called deliberately, by a human, through whatever future integration exposes it — never a command.
+
+## 1. `inventory:reconcile {--company=} {--product=} {--fix}`
+
+**Read-only stock reconciliation command.** Default behavior (no `--fix`) is always dry-run/report-only — the inverted default matches this codebase's existing `inventory:prepare-company --dry-run` precedent in spirit (safe-by-default), though here safety is the *unflagged* default rather than requiring an explicit flag to get it, since reconciliation's normal use is diagnostic.
+
+Three independent drift checks, each reported separately:
+1. `stock_positions.quantity_on_hand` vs. `SUM(stock_movements.quantity)` grouped by `(company_id, product_id, warehouse_id)`.
+2. `stock_bin_positions.quantity_on_hand` vs. the same sum, grouped additionally by `bin_id`.
+3. Cross-tier agreement: for every bin-tracked warehouse, `stock_positions.quantity_on_hand` vs. `SUM(stock_bin_positions.quantity_on_hand)` across that warehouse's bins.
+
+`--company=`/`--product=` narrow the scope; omitting both scans every company (read-only, so this is safe even at full scale — no lock is held during the report pass). Output is a structured report (row counts checked, drift found/not found, exact discrepancy amounts) — never product names or other potentially sensitive content beyond what an operator running this command already has access to, matching the reporting-content discipline already established by `inventory:prepare-company`'s own `reportPlan()`.
+
+### `--fix`: detect read-only, then repair each drifted identity under its own lock (redesigned in this revision)
+
+**The original design's flaw**: it described `--fix` as reusing the same read-only report pass's numbers to drive the write — "the same read, then... writes the corrected value." That report pass takes no lock, so by the time the write for a given identity actually happens (potentially much later in a full-company scan), a concurrent posting could have already changed the true ledger sum, and the write would silently repair the projection to a value that was already stale the moment it was chosen. `--fix` never wrote to a moving target through a *lock*, only through *timing that happened to usually be fine*.
+
+**The fix — repair is now three distinct passes, not one**:
+
+1. **Detect (read-only, unlocked, exactly as before)**: the same drift report described above. Produces a list of drifted `(company, product, warehouse[, bin])` identities. No lock, no write, safe to run at any scale.
+2. **Repair, per identity, each in its own transaction**: for every drifted identity from step 1, independently:
+   - Open `DB::transaction()`.
+   - `lockForUpdate()` the `stock_positions` row (and `stock_bin_positions` row, if bin-scoped) for that exact identity — **the same row, locked the same way**, that `InventoryPostingService`'s own posting sequence locks (`posting-service-proposal.md` Step B). This is what makes repair and a concurrent real posting against the same identity mutually exclusive: whichever acquires the lock first proceeds; the other blocks until the first commits, then sees the now-current state. No new locking primitive exists anywhere in this design — it is the same row, the same `lockForUpdate()` call, reused.
+   - **Recompute** `SUM(stock_movements.quantity)` for that identity, inside the transaction, under the lock just acquired — not the number from step 1's report, which may already be stale by the time this transaction runs.
+   - Write the recomputed value to `quantity_on_hand`.
+   - **Reverify**: recompute the same `SUM(stock_movements.quantity)` a second time, still inside the same transaction, still under the same lock. If it disagrees with what was just written (which would mean something impossible happened between the two reads of a row this transaction has held locked the entire time — a genuine bug worth surfacing loudly), roll back and report a hard error for that identity instead of committing an unverifiable value. If it agrees (the expected case), commit.
+3. Report per-identity outcome (repaired / already-correct-by-the-time-the-lock-was-acquired / hard error), not just a single aggregate count.
+
+**Why this is safe against a moving target**: the report from step 1 only *selects which identities to look at* — it never supplies the value that gets written. The value written always comes from a recompute performed after the lock for that exact row is held, which is the same guarantee `InventoryPostingService` itself relies on for every ordinary posting. A posting that lands on an identity between step 1's report and step 2's lock acquisition is not missed or overwritten — step 2's recompute naturally includes it, because it re-sums the ledger fresh, under lock, rather than trusting the earlier report.
+
+This command still never touches `stock_movements` and never needs (or is permitted to invoke) the immutability bypass — repair only ever locks and writes `stock_positions`/`stock_bin_positions`.
+
+## 2. `inventory:rebuild-position {--company=} {--product=} {--warehouse=} {--bin=}`
+
+**Guarded, narrow, single-row projection rebuild.** All of `--company`, `--product`, `--warehouse` are required (the command errors out, doing nothing, if any is omitted) — deliberately no "rebuild everything" shortcut, so a mistaken invocation can only ever affect the one row explicitly named. `--bin` is optional; when supplied, rebuilds only that bin's `stock_bin_positions` row (does not cascade to the warehouse-level `stock_positions` row); when omitted, rebuilds only the warehouse-level row.
+
+**Uses the identical lock → recompute → write → reverify → commit sequence as `inventory:reconcile --fix`'s per-identity repair pass** (above), narrowed to the one identity named by its flags — not merely "the same locked path" as a vague gesture, but literally the same three-step repair logic, invoked directly against one identity instead of iterating a drift report first. This is the narrower, explicit-target sibling of that command's `--fix` mode — useful when an operator already knows exactly which row drifted and wants to act on it directly without a full scan.
+
+## 3. Posting inspection command / report
+
+**`inventory:inspect-postings {--company=} {--product=} {--warehouse=} {--from=} {--to=} {--source-document-type=} {--source-document-id=}`** — read-only. Lists `stock_movements` rows matching the supplied filters (at least one of `--company` or `--source-document-type`+`--source-document-id` required, to prevent an accidental full-table scan on a large install), showing `movement_type`, signed `quantity`, `posting_key`, `source_document_type`/`source_document_id`/`source_line_type`/`source_line_id`, `occurred_at`/`posted_at`, `posted_by`, and — for a reversal — the movement it reverses; for an original movement that has since been reversed, whether a reversal exists and its ID. This is the operational answer to "what happened to this product/warehouse/document" without needing direct database access — purely a read/report tool, no write path at all.
+
+## 4. Operational handling for failed/conflicting postings
+
+Since `InventoryPostingService` never silently swallows a genuine failure (every rejection is a typed exception — `InventoryNotActiveException`, `InventoryValidationException`, `PostingConflictException` — never a generic error or a `false` return; an exact retry is not a failure at all and returns normally, see `posting-service-proposal.md`), the operational question is entirely "how does an operator find out a posting attempt failed, after the fact, from outside the request/process that attempted it" — since Phase 1B has no integration point yet, there is no real caller to generate this scenario in production today. This is a genuine, honestly-unresolved question, listed as an open risk in `review-gate-report.md`, not designed away here: whichever future phase actually wires a document controller/observer to this service is what will determine the real failure-visibility requirement (does a failed posting need to block the document save entirely, as this codebase's existing patterns already do for `CompanyController::store()`'s own transactional rollback-and-generic-error convention — or does it need a distinct "posting pending/failed" state surfaced somewhere). Proposing a specific mechanism now, before there is a real caller, would risk designing the wrong thing.
+
+## `DatabaseSafetyGuard` relationship
+
+Neither `inventory:reconcile` nor `inventory:rebuild-position` is "destructive" in `DatabaseSafetyGuard`'s own specific sense (no `migrate:fresh`, no truncation, no schema reset) — matching the same characterization Phase 1A's own `inventory:prepare-company` already carries in its docblock ("not a destructive command in the `DatabaseSafetyGuard` sense... safe to run against a real production database"). Both commands are therefore safe, by design, to run against `civicdemo` once Phase 1B ships — the same default-safe spirit applies throughout this design regardless of whether the guard's specific mechanism formally gates them.
+
+The one piece of tooling in this whole plan that genuinely is destructive-adjacent — `Tests\Support\LedgerMaintenanceMode::withBypass()` (see `immutability-design.md`) — is not an operational command at all, is not listed among the three tools above, lives under `tests/Support/`, and is unconditionally gated by `DatabaseSafetyGuard::ensureSafeToDestroy()` before it does anything.

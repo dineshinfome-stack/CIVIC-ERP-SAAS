@@ -66,19 +66,20 @@ class InventorySetting extends BaseModel
         return $this->lifecycle_state === self::STATE_DISABLED;
     }
 
+    /**
+     * Phase 1B wiring obligation, closed: queries company-scoped
+     * `stock_movements` existence directly - a single indexed
+     * existence check (company_id is the leading column of every index
+     * on that table), not a count. `withoutGlobalScopes()` since this
+     * runs from contexts (CompanyInventoryCleanupService, called from
+     * CompanyObserver::deleting()) that must not rely on an
+     * authenticated session's tenant scope.
+     */
     public function hasLedgerHistory(): bool
     {
-        // No stock_movements table exists in Phase 1A - always false
-        // here, by construction. Kept as an explicit method (not
-        // inlined at every call site) so Phase 1B's implementation only
-        // has to change this one place, and every Phase 1A caller
-        // (CompanyObserver::deleting(), the lifecycle service) is
-        // already written against the right question instead of
-        // "is lifecycle_state active/suspended", which is a related but
-        // not identical fact - see docs/erp/phase-1/proposed-architecture.md
-        // §14d ("state and history existence are checked independently,
-        // not assumed to always agree").
-        return false;
+        return StockMovement::withoutGlobalScopes()
+            ->where('company_id', $this->company_id)
+            ->exists();
     }
 
     public static function forCompany(int $companyId): ?self

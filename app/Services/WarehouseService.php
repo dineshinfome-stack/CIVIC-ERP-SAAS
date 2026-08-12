@@ -5,7 +5,9 @@ namespace App\Services;
 use App\Exceptions\Inventory\InventoryValidationException;
 use App\Models\InventorySetting;
 use App\Models\ProductInventorySetting;
+use App\Models\StockBinPosition;
 use App\Models\Warehouse;
+use App\Models\WarehouseBin;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 
@@ -116,6 +118,86 @@ class WarehouseService
 
             return $settings;
         }, 5);
+    }
+
+    /**
+     * Phase 1B (docs/erp/phase-1b/posting-service-proposal.md "Bin
+     * requirement"). Locks the warehouse row first - the exact same lock
+     * position InventoryPostingService's own Step B takes for it - so a
+     * concurrent posting and a concurrent toggle of this flag always
+     * serialize against each other through ordinary InnoDB row-lock
+     * contention, never a separate coordination mechanism. Requires at
+     * least one active bin (checked while the lock is held): enabling
+     * with zero eligible bins would make every future posting against
+     * this warehouse unpostable.
+     */
+    public function enableBinTracking(int $companyId, int $warehouseId): Warehouse
+    {
+        return DB::transaction(function () use ($companyId, $warehouseId) {
+            $warehouse = Warehouse::withoutGlobalScopes()
+                ->where('company_id', $companyId)
+                ->where('id', $warehouseId)
+                ->lockForUpdate()
+                ->first();
+
+            if ($warehouse === null) {
+                throw new InventoryValidationException("Warehouse {$warehouseId} does not belong to company {$companyId} or does not exist.");
+            }
+
+            $activeBinCount = WarehouseBin::withoutGlobalScopes()
+                ->where('company_id', $companyId)
+                ->where('warehouse_id', $warehouseId)
+                ->where('status', 'active')
+                ->count();
+
+            if ($activeBinCount === 0) {
+                throw new InventoryValidationException("Cannot enable bin tracking for warehouse {$warehouseId} - it has no active bins. Add at least one active bin first.");
+            }
+
+            $warehouse->bin_tracking_enabled = true;
+            $warehouse->save();
+
+            return $warehouse;
+        });
+    }
+
+    /**
+     * Requires zero `stock_bin_positions` rows for this warehouse - a
+     * row is created only on the warehouse's first-ever bin-attributed
+     * posting, so "zero rows" is exactly "this warehouse has never
+     * received one," which is the precise, checkable meaning of "no
+     * ledger/bin-position history" this rule uses. Any history at all is
+     * unconditionally disqualifying - there is no override, since Phase
+     * 1B has no mechanism for auditing or migrating bin-level history out
+     * from under a disabled flag.
+     */
+    public function disableBinTracking(int $companyId, int $warehouseId): Warehouse
+    {
+        return DB::transaction(function () use ($companyId, $warehouseId) {
+            $warehouse = Warehouse::withoutGlobalScopes()
+                ->where('company_id', $companyId)
+                ->where('id', $warehouseId)
+                ->lockForUpdate()
+                ->first();
+
+            if ($warehouse === null) {
+                throw new InventoryValidationException("Warehouse {$warehouseId} does not belong to company {$companyId} or does not exist.");
+            }
+
+            $hasBinPositionHistory = StockBinPosition::withoutGlobalScopes()
+                ->where('company_id', $companyId)
+                ->where('warehouse_id', $warehouseId)
+                ->exists();
+
+            if ($hasBinPositionHistory) {
+                throw new InventoryValidationException("Cannot disable bin tracking for warehouse {$warehouseId} - it already has bin-level ledger history. This cannot be undone once any bin-attributed posting has occurred.");
+            }
+
+            $warehouse->bin_tracking_enabled = false;
+            $warehouse->save();
+
+            return $warehouse;
+        });
     }
 
     public function activate(Warehouse $warehouse): Warehouse
