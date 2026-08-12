@@ -2071,9 +2071,22 @@ class Module extends BaseModel
         // a single, minimal permission gating warehouse/bin/inventory
         // lifecycle configuration - no stock-quantity/opening-balance/
         // batch/serial/reservation UI exists in this phase for any
-        // permission to gate. Picked up idempotently by re-running the
-        // existing ModulePermissionSeeder (Permission::updateOrCreate()
-        // already makes it safe to run repeatedly).
+        // permission to gate. This array is the canonical application
+        // definition used during fresh seeding (ModulePermissionSeeder
+        // reads it when building a brand-new database from scratch).
+        // Production upgrades of an already-running database must NOT
+        // provision this permission by rerunning the full seeder -
+        // ModulePermissionSeeder::permissionTypes() does a plain,
+        // unconditional insert() of the five permission_types rows, not
+        // firstOrCreate()/updateOrCreate(), so rerunning it against a
+        // live database duplicates that table (see
+        // docs/erp/phase-1/phase-1a-inventory-permission-provisioning.md
+        // for the full root-cause analysis this corrected). The
+        // supported upgrade path is the versioned, idempotent migration
+        // database/migrations/2026_08_12_090008_provision_inventory_settings_permission.php,
+        // which provisions this exact permission (and backfills it onto
+        // every existing company) without touching permission_types at
+        // all.
         [
             'module_name' => 'inventory',
             'permissions' => [
