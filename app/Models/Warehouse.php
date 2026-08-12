@@ -26,6 +26,7 @@ class Warehouse extends BaseModel
         'address_line',
         'gst_registration_id',
         'status',
+        'bin_tracking_enabled',
         'added_by',
         'last_updated_by',
     ];
@@ -33,6 +34,7 @@ class Warehouse extends BaseModel
     protected $casts = [
         'company_id' => 'integer',
         'gst_registration_id' => 'integer',
+        'bin_tracking_enabled' => 'boolean',
         'added_by' => 'integer',
         'last_updated_by' => 'integer',
     ];
@@ -50,6 +52,19 @@ class Warehouse extends BaseModel
     public function isActive(): bool
     {
         return $this->status === 'active';
+    }
+
+    /**
+     * Phase 1B (docs/erp/phase-1b/posting-service-proposal.md "Bin
+     * requirement"). Read directly off this row - InventoryPostingService
+     * always calls this only after locking the row via lockForUpdate(),
+     * never before, so the value it sees is always authoritative for the
+     * transaction currently running, not a value read earlier and
+     * trusted.
+     */
+    public function isBinTrackingEnabled(): bool
+    {
+        return (bool) $this->bin_tracking_enabled;
     }
 
     /**

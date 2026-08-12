@@ -15,6 +15,7 @@
         "barryvdh/laravel-translation-manager": "^0.6.3",
         "billowapp/payfast": "^0.6.2",
         "billowapp/show-me-the-money": "0.4.4",
+        "brick/math": "^0.17",
         "craftsys/msg91-laravel": "*",
         "doctrine/dbal": "^3.0",
         "dompdf/dompdf": "^3.0",

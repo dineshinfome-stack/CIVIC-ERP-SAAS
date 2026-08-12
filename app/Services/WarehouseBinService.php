@@ -147,29 +147,98 @@ class WarehouseBinService
         return $bin;
     }
 
+    /**
+     * Phase 1B (docs/erp/phase-1b/posting-service-proposal.md "Bin
+     * requirement"). Locks the warehouse row first, then the target bin
+     * row - the same relative order (warehouse before bin)
+     * InventoryPostingService's own Step B uses - so this serializes
+     * correctly against a concurrent posting or a concurrent
+     * WarehouseService::enableBinTracking()/disableBinTracking() call.
+     * Rejects deactivating a warehouse's last active bin while
+     * bin_tracking_enabled is true - a warehouse can never be left
+     * claiming bin tracking with zero eligible bins.
+     */
     public function deactivate(WarehouseBin $bin): WarehouseBin
     {
-        if ($bin->is_default_receiving || $bin->is_default_shipping) {
-            throw new InventoryValidationException('Cannot deactivate a bin that is currently a default receiving or shipping bin - choose a replacement default first.');
-        }
+        return DB::transaction(function () use ($bin) {
+            $this->guardLastActiveBin($bin, 'deactivate');
 
-        $bin->status = 'inactive';
-        $bin->save();
+            $lockedBin = $this->lockBin($bin);
 
-        return $bin;
+            if ($lockedBin->is_default_receiving || $lockedBin->is_default_shipping) {
+                throw new InventoryValidationException('Cannot deactivate a bin that is currently a default receiving or shipping bin - choose a replacement default first.');
+            }
+
+            $lockedBin->status = 'inactive';
+            $lockedBin->save();
+
+            return $lockedBin;
+        });
     }
 
     public function delete(WarehouseBin $bin): void
     {
-        if ($bin->is_default_receiving || $bin->is_default_shipping) {
-            throw new InventoryValidationException('Cannot delete a bin that is currently a default receiving or shipping bin - choose a replacement default first.');
+        DB::transaction(function () use ($bin) {
+            $this->guardLastActiveBin($bin, 'delete');
+
+            $lockedBin = $this->lockBin($bin);
+
+            if ($lockedBin->is_default_receiving || $lockedBin->is_default_shipping) {
+                throw new InventoryValidationException('Cannot delete a bin that is currently a default receiving or shipping bin - choose a replacement default first.');
+            }
+
+            try {
+                $lockedBin->delete();
+            } catch (QueryException $e) {
+                throw new InventoryValidationException('Cannot delete this bin - it is still referenced elsewhere.', previous: $e);
+            }
+        });
+    }
+
+    /**
+     * Locks the warehouse row (if it still exists) before the bin row,
+     * then rejects if this bin is the last remaining active bin of a
+     * warehouse with bin_tracking_enabled = true. Counts under the same
+     * locks acquired here, so "last active bin" is a stable fact for the
+     * duration of this call, not a value read earlier and trusted.
+     */
+    private function guardLastActiveBin(WarehouseBin $bin, string $action): void
+    {
+        $warehouse = Warehouse::withoutGlobalScopes()
+            ->where('company_id', $bin->company_id)
+            ->where('id', $bin->warehouse_id)
+            ->lockForUpdate()
+            ->first();
+
+        if ($warehouse === null || !$warehouse->isBinTrackingEnabled()) {
+            return;
         }
 
-        try {
-            $bin->delete();
-        } catch (QueryException $e) {
-            throw new InventoryValidationException('Cannot delete this bin - it is still referenced elsewhere.', previous: $e);
+        $remainingActiveBins = WarehouseBin::withoutGlobalScopes()
+            ->where('company_id', $bin->company_id)
+            ->where('warehouse_id', $bin->warehouse_id)
+            ->where('status', 'active')
+            ->where('id', '!=', $bin->id)
+            ->count();
+
+        if ($remainingActiveBins === 0) {
+            throw new InventoryValidationException("Cannot {$action} bin {$bin->id} - it is the last active bin in a warehouse with bin tracking enabled. Disable bin tracking first, or activate another bin.");
         }
+    }
+
+    private function lockBin(WarehouseBin $bin): WarehouseBin
+    {
+        $lockedBin = WarehouseBin::withoutGlobalScopes()
+            ->where('company_id', $bin->company_id)
+            ->where('id', $bin->id)
+            ->lockForUpdate()
+            ->first();
+
+        if ($lockedBin === null) {
+            throw new InventoryValidationException("Bin {$bin->id} no longer exists.");
+        }
+
+        return $lockedBin;
     }
 
     private function requireActiveWarehouse(int $companyId, int $warehouseId): Warehouse
