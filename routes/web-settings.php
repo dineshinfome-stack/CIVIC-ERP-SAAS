@@ -6,6 +6,8 @@ use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\LeaveTypeController;
 use App\Http\Controllers\AppSettingController;
 use App\Http\Controllers\GoogleAuthController;
+use App\Http\Controllers\InventorySettingController;
+use App\Http\Controllers\ProductInventorySettingController;
 use App\Http\Controllers\TicketTypeController;
 use App\Http\Controllers\CustomFieldController;
 use App\Http\Controllers\LeadSettingController;
@@ -57,6 +59,8 @@ use App\Http\Controllers\ShiftRotationController;
 use App\Http\Controllers\SignUpSettingController;
 use App\Http\Controllers\TaxSettingController;
 use App\Http\Controllers\UnitTypeController;
+use App\Http\Controllers\WarehouseBinController;
+use App\Http\Controllers\WarehouseController;
 use App\Http\Controllers\UpdateAppController;
 use App\Http\Controllers\AppDownloadsController;
 use Illuminate\Support\Facades\Route;
@@ -120,6 +124,28 @@ Route::group(['middleware' => 'auth', 'prefix' => 'account/settings'], function 
     /* unitType */
     Route::resource('unit-type', UnitTypeController::class);
     Route::post('unit-types/set-default', [UnitTypeController::class, 'setDefaultUnit'])->name('unit-type.set_default');
+
+    /* Inventory Settings (Phase 1A - docs/erp/phase-1/proposed-architecture.md) */
+    Route::get('inventory-settings', [InventorySettingController::class, 'index'])->name('inventory-settings.index');
+    Route::post('inventory-settings/start-preparing', [InventorySettingController::class, 'startPreparing'])->name('inventory-settings.start_preparing');
+    Route::post('inventory-settings/cancel-preparing', [InventorySettingController::class, 'cancelPreparing'])->name('inventory-settings.cancel_preparing');
+
+    Route::post('warehouses/{warehouse}/activate', [WarehouseController::class, 'activate'])->name('warehouses.activate');
+    Route::post('warehouses/{warehouse}/deactivate', [WarehouseController::class, 'deactivate'])->name('warehouses.deactivate');
+    Route::post('warehouses/{warehouse}/set-default', [WarehouseController::class, 'setDefault'])->name('warehouses.set_default');
+    Route::resource('warehouses', WarehouseController::class);
+
+    Route::get('warehouses/{warehouse}/bins', [WarehouseBinController::class, 'index'])->name('warehouse-bins.index');
+    Route::post('warehouses/{warehouse}/bins', [WarehouseBinController::class, 'store'])->name('warehouse-bins.store');
+    Route::put('warehouses/{warehouse}/bins/{bin}', [WarehouseBinController::class, 'update'])->name('warehouse-bins.update');
+    Route::delete('warehouses/{warehouse}/bins/{bin}', [WarehouseBinController::class, 'destroy'])->name('warehouse-bins.destroy');
+    Route::post('warehouses/{warehouse}/bins/{bin}/activate', [WarehouseBinController::class, 'activate'])->name('warehouse-bins.activate');
+    Route::post('warehouses/{warehouse}/bins/{bin}/deactivate', [WarehouseBinController::class, 'deactivate'])->name('warehouse-bins.deactivate');
+    Route::post('warehouses/{warehouse}/bins/{bin}/set-default-receiving', [WarehouseBinController::class, 'setDefaultReceiving'])->name('warehouse-bins.set_default_receiving');
+    Route::post('warehouses/{warehouse}/bins/{bin}/set-default-shipping', [WarehouseBinController::class, 'setDefaultShipping'])->name('warehouse-bins.set_default_shipping');
+
+    Route::get('products/{product}/inventory-setting', [ProductInventorySettingController::class, 'edit'])->name('product-inventory-settings.edit');
+    Route::put('products/{product}/inventory-setting', [ProductInventorySettingController::class, 'update'])->name('product-inventory-settings.update');
 
     /* Start Ticket settings routes */
     Route::post('ticket-agents/update-group/{id}', [TicketAgentController::class, 'updateGroup'])->name('ticket_agents.update_group');

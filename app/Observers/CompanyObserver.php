@@ -17,7 +17,9 @@ use App\Models\EmailNotificationSetting;
 use App\Models\EmployeeShift;
 use App\Models\GlobalSetting;
 use App\Models\GoogleCalendarModule;
+use App\Models\InventorySetting;
 use App\Models\InvoiceSetting;
+use App\Services\CompanyInventoryCleanupService;
 use App\Models\LeadCustomForm;
 use App\Models\LeadSource;
 use App\Models\LeadStatus;
@@ -202,6 +204,7 @@ class CompanyObserver
         $this->googleCalendar($company);
         $this->unitType($company);
         $this->leadStages($company);
+        $this->inventorySettings($company);
 
         // WORKSUITESAAS
         $this->updateSubscription($company, $company->package);
@@ -210,8 +213,82 @@ class CompanyObserver
         event(new NewCompanyCreatedEvent($company));
     }
 
+    /**
+     * Phase 1A (docs/erp/phase-1/proposed-architecture.md §14c). Creates
+     * the company's `inventory_settings` row, `disabled` state,
+     * `default_warehouse_id` left null - existence and being *chosen*
+     * as the company's inventory default are two separate facts (§5a);
+     * this only establishes the former. No `MAIN` warehouse and no
+     * `product_inventory_settings` rows are created here - a brand-new
+     * company has no tracked products yet, and creating an unused
+     * warehouse for every signup regardless of whether the company ever
+     * enables inventory would be speculative complexity this phase's
+     * own constraints prohibit. Those are the guarded
+     * `inventory:prepare-company` command's job, run explicitly, later,
+     * if and when the company actually wants them.
+     *
+     * Idempotent: InventorySetting::updateOrCreate() means a duplicate
+     * observer execution (which should not happen - registered exactly
+     * once in EventServiceProvider - but checked defensively per this
+     * phase's "do not assume" standard) can never create a second row
+     * for the same company, since `company_id` is that table's own
+     * primary key.
+     *
+     * Atomicity note (corrected after
+     * docs/erp/phase-1/phase-1a-database-incident.md - the original
+     * claim here, that neither production controller had an explicit
+     * catch/rollback, is no longer true and is kept only as history in
+     * that document, not restated here): this call participates in
+     * whichever transaction the calling code already has open around
+     * `$company->save()`, identical in kind to every other provisioning
+     * call already in this method (currencies, roles, module settings,
+     * etc.) - it has no transaction boundary of its own. Both real
+     * production entry points now wrap their entire body, including
+     * this call, in `DB::beginTransaction()`/`DB::commit()` with a
+     * `catch (\Throwable $e) { DB::rollback(); ... }`:
+     * `SuperAdmin\CompanyController::store()` and
+     * `SuperAdmin\CompanyRegisterController::store()`. A failure here
+     * therefore rolls back the whole company, not just this row, when
+     * reached through either of those two controllers.
+     *
+     * This guarantee does NOT extend to company creation that bypasses
+     * both controllers - a raw `Company::create()`/`new Company()` call
+     * from a script, a console command, or `php artisan tinker` (with
+     * no `APP_ENV=testing` misconfiguration to blame - see the
+     * incident report for exactly this happening once) still fires this
+     * observer with no controller-owned transaction around it, and a
+     * failure here would leave that company's earlier provisioning
+     * steps (roles, currencies, ...) committed with no
+     * `inventory_settings` row. The guarded `inventory:prepare-company`
+     * command is the supported way to both detect that gap (a company
+     * with roles but no `inventory_settings` row) and recover it
+     * (backfilling the missing row) - see
+     * `CompanyProvisioningAtomicityTest` for both directions tested.
+     * See docs/erp/phase-1/phase-1a-implementation.md and
+     * phase-1a-database-incident.md for the full account.
+     */
+    private function inventorySettings(Company $company): void
+    {
+        InventorySetting::withoutGlobalScopes()->updateOrCreate(
+            ['company_id' => $company->id],
+            ['lifecycle_state' => InventorySetting::STATE_DISABLED]
+        );
+    }
+
     public function deleting(Company $company)
     {
+        // Phase 1A (docs/erp/phase-1/proposed-architecture.md §14d):
+        // must run before anything else in this method, and before
+        // Eloquent's own delete proceeds - inventory_settings.company_id's
+        // RESTRICT foreign key would otherwise turn a company deletion
+        // attempt into a raw, unhelpful SQL exception for any prepared
+        // company. Throws (aborting the whole deletion, nothing partial)
+        // for a preparing/active/suspended/history-bearing company;
+        // silently cleans up and allows deletion to proceed for a
+        // disabled company with no history; does nothing for a company
+        // that was never prepared at all.
+        app(CompanyInventoryCleanupService::class)->prepareForDeletion($company);
+
         if ($company->fileStorage->isNotEmpty()) {
             foreach ($company->fileStorage as $files) {
                 Files::deleteFile($files->filename, $files->path);

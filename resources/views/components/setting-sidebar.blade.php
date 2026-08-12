@@ -74,6 +74,11 @@
                                  :text="__('app.menu.taxSettings')"/>
         @endif
 
+        @if (in_array(user()->permission('manage_inventory_settings'), ['all', 'added']))
+            <x-setting-menu-item :active="$activeMenu" menu="inventory_settings" :href="route('inventory-settings.index')"
+                                 :text="__('app.menu.inventorySettings')"/>
+        @endif
+
         @if (user()->permission('manage_ticket_setting') == 'all' && in_array('tickets', user_modules()))
             <x-setting-menu-item :active="$activeMenu" menu="ticket_settings" :href="route('ticket-settings.index')"
                                  :text="__('app.menu.ticketSettings')"/>

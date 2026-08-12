@@ -38,7 +38,13 @@ class DocumentNumberServiceNestedTransactionTest extends TestCase
     {
         if ($this->companyId !== null) {
             DocumentSequence::withoutGlobalScopes()->where('company_id', $this->companyId)->delete();
-            \Illuminate\Support\Facades\DB::table('companies')->where('id', $this->companyId)->delete();
+            // Company::delete() (not a raw query-builder delete) so
+            // CompanyObserver::deleting() fires and cleans up the
+            // inventory_settings row Phase 1A now creates for every
+            // company - a raw DB::table('companies')->delete() bypasses
+            // that observer and is rejected by inventory_settings'
+            // RESTRICT foreign key (docs/erp/phase-1/proposed-architecture.md §14d).
+            \App\Models\Company::withoutGlobalScopes()->find($this->companyId)?->delete();
         }
 
         parent::tearDown();

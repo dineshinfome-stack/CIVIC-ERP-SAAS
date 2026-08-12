@@ -575,23 +575,57 @@ if (!function_exists('time_log_setting')) {
 
 if (!function_exists('check_migrate_status')) {
 
+    /**
+     * Read-only pending-migration check for HTTP request paths (called from
+     * Controller::checkMigrateStatus() and FortifyServiceProvider's login
+     * view). Deliberately locked down after
+     * docs/erp/phase-1/phase-1a-database-incident.md: an HTTP request must
+     * never be able to run migrations, module migrations, schema loading,
+     * rollback, or cache-clearing commands as a side effect of a pending
+     * migration.
+     *
+     * `migrate:check` (a vendor package command) only inspects the
+     * migrations table and returns a non-zero exit code when rows are
+     * pending - it does not mutate anything, so it is safe to call here.
+     * `migrate`/`optimize:clear` are never called from this function, or
+     * from anywhere else in the HTTP request lifecycle. If migrations are
+     * pending, the request fails closed with a 503 response before any
+     * further application logic runs - identically for AJAX and
+     * non-AJAX requests, with no environment flag able to change that.
+     * Applying migrations is exclusively a CLI/operational action
+     * (`php artisan migrate`), run deliberately by an operator.
+     *
+     * Deliberately NOT cached in session (fixed after a second review
+     * round - docs/erp/phase-1/phase-1a-database-incident.md §"stale
+     * session"): a long-lived session value that skips this check would
+     * let a session that established itself before a deployment
+     * continue reaching application code against an outdated schema
+     * after new migration files land, without ever re-checking. This
+     * function therefore re-runs the read-only `migrate:check` on every
+     * call. `migrate:check` is a single lightweight query against the
+     * `migrations` table compared with files on disk - if this ever
+     * proves too expensive under real load, the correct fix is a
+     * deployment-sensitive cache keyed by a fingerprint of the actual
+     * migration file manifest (e.g. a hash of `database/migrations`'
+     * filenames, invalidated the moment a new migration file appears on
+     * disk) - never a time-based or session-based cache, both of which
+     * can miss a migration deployed mid-session exactly as described
+     * above.
+     */
     // @codingStandardsIgnoreLine
     function check_migrate_status()
     {
+        $pending = Artisan::call('migrate:check') !== 0;
 
-        if (!session()->has('check_migrate_status')) {
+        if ($pending) {
+            \Illuminate\Support\Facades\Log::warning(
+                'HTTP request blocked: pending database migrations detected. Migrations must be applied via an explicit CLI action (php artisan migrate), never automatically from a web request.'
+            );
 
-            $status = Artisan::call('migrate:check');
-
-            if ($status && !request()->ajax()) {
-                Artisan::call('migrate', ['--force' => true, '--schema-path' => 'do not run schema path']); // Migrate database
-                Artisan::call('optimize:clear');
-            }
-
-            session(['check_migrate_status' => 'Good']);
+            abort(503, 'This application requires a database update before it can continue. Please contact your administrator.');
         }
 
-        return session('check_migrate_status');
+        return 'Good';
     }
 }
 

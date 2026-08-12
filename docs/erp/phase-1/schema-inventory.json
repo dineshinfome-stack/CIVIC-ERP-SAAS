@@ -1,0 +1,196 @@
+{
+  "profiled_database": "civicdemo",
+  "profiled_at": "2026-08-11",
+  "mysql_variant": "MariaDB 10.4.32",
+  "variant_notes": [
+    "MariaDB 10.4 supports CHECK constraints (since 10.2.1) - usable for Phase 1 invariants.",
+    "MariaDB's JSON type is a LONGTEXT alias with an automatic CHECK constraint, not a native binary JSON type as in MySQL 8 - any 'metadata JSON' column will not be natively indexable/queryable the way it would be on MySQL 8.",
+    "InnoDB confirmed as the storage engine for every table inspected - SELECT ... FOR UPDATE row locking is available."
+  ],
+  "existing_inventory_related_tables": {
+    "products": {
+      "engine": "InnoDB",
+      "auto_increment_next": 5,
+      "columns": [
+        {"name": "id", "type": "int(10) unsigned", "nullable": false, "key": "PRIMARY"},
+        {"name": "company_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> companies.id, ON DELETE CASCADE"},
+        {"name": "name", "type": "varchar(191)", "nullable": false},
+        {"name": "price", "type": "varchar(191)", "nullable": false, "note": "stored as VARCHAR, not a numeric type"},
+        {"name": "purchase_price", "type": "varchar(191)", "nullable": true, "note": "stored as VARCHAR, not a numeric type"},
+        {"name": "purchase_information", "type": "enum('1','0')", "nullable": false, "default": "0", "note": "boolean modeled as string enum"},
+        {"name": "track_inventory", "type": "enum('1','0')", "nullable": false, "default": "0", "note": "boolean modeled as string enum; this is the flag that determines whether a product participates in stock tracking at all"},
+        {"name": "opening_stock", "type": "int(11)", "nullable": true, "note": "INTEGER only - cannot represent fractional opening stock (e.g. 12.5 kg)"},
+        {"name": "rate_per_unit", "type": "double", "nullable": true},
+        {"name": "taxes", "type": "varchar(191)", "nullable": true, "note": "JSON-encoded array of tax IDs stored as a string, decoded manually in code"},
+        {"name": "category_id", "type": "bigint(20) unsigned", "nullable": true, "key": "FK -> product_category.id, ON DELETE SET NULL"},
+        {"name": "sub_category_id", "type": "bigint(20) unsigned", "nullable": true, "key": "FK -> product_sub_category.id, ON DELETE SET NULL"},
+        {"name": "hsn_sac_code", "type": "varchar(191)", "nullable": true},
+        {"name": "type", "type": "enum('goods','service')", "nullable": true, "default": "goods"},
+        {"name": "status", "type": "enum('active','inactive')", "nullable": false, "default": "active"},
+        {"name": "unit_id", "type": "bigint(20) unsigned", "nullable": true, "key": "FK -> unit_types.id, ON DELETE SET NULL"},
+        {"name": "sku", "type": "varchar(191)", "nullable": true}
+      ],
+      "no_current_stock_column": "Confirmed: no 'quantity'/'current_stock'/'stock_on_hand' column exists on products. opening_stock is the only stock-shaped field, and it is never updated after creation (see stock-semantics-audit.md) - current stock must be computed elsewhere, or is not computed at all in a single reusable place.",
+      "unique_constraints": "NONE beyond PRIMARY KEY. sku has no unique index at all (not even non-unique) - duplicate SKUs within or across companies are not prevented at the database level.",
+      "soft_deletes": false,
+      "deleted_at_column": false
+    },
+    "unit_types": {
+      "engine": "InnoDB",
+      "columns": [
+        {"name": "id", "type": "bigint(20) unsigned", "nullable": false, "key": "PRIMARY"},
+        {"name": "company_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> companies.id, ON DELETE CASCADE"},
+        {"name": "unit_type", "type": "varchar(191)", "nullable": false},
+        {"name": "default", "type": "tinyint(1)", "nullable": false, "default": 0}
+      ],
+      "unique_constraints": "NONE beyond PRIMARY KEY. No (company_id, unit_type) uniqueness - duplicate unit names per company are not prevented at the database level. No DB-level guarantee that only one row per company has default=1.",
+      "soft_deletes": false
+    },
+    "purchase_inventory_adjustment": {
+      "engine": "InnoDB",
+      "role": "Header/batch row for a stock adjustment event - one row per adjustment submission, potentially covering multiple products via purchase_stock_adjustments child rows.",
+      "columns": [
+        {"name": "id", "type": "int(10) unsigned", "nullable": false, "key": "PRIMARY"},
+        {"name": "company_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> companies.id, ON DELETE CASCADE"},
+        {"name": "reason_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> purchase_stock_adjustment_reasons.id, ON DELETE CASCADE"},
+        {"name": "type", "type": "enum('quantity','value')", "nullable": false, "default": "quantity"},
+        {"name": "date", "type": "date", "nullable": true},
+        {"name": "default_image", "type": "int(11)", "nullable": true, "note": "misleadingly-named integer column, not a string path"}
+      ],
+      "soft_deletes": false
+    },
+    "purchase_stock_adjustments": {
+      "engine": "InnoDB",
+      "role": "Line row within a purchase_inventory_adjustment header - one row per product affected by that adjustment event. Also appears to double as the row type used to record a product's opening stock (see data profile: the one existing row has quantity_adjustment=0 and net_quantity equal to the product's opening_stock).",
+      "columns": [
+        {"name": "id", "type": "int(10) unsigned", "nullable": false, "key": "PRIMARY"},
+        {"name": "company_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> companies.id, ON DELETE CASCADE"},
+        {"name": "inventory_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> purchase_inventory_adjustment.id, ON DELETE CASCADE"},
+        {"name": "product_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> products.id, ON DELETE CASCADE - see risk: deleting a product hard-deletes its entire adjustment history"},
+        {"name": "reason_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> purchase_stock_adjustment_reasons.id, ON DELETE CASCADE"},
+        {"name": "type", "type": "enum('quantity','value')", "nullable": false, "default": "quantity"},
+        {"name": "date", "type": "date", "nullable": true},
+        {"name": "reference_number", "type": "varchar(50)", "nullable": true},
+        {"name": "net_quantity", "type": "double", "nullable": true, "note": "no fixed precision/scale - floating point"},
+        {"name": "quantity_adjustment", "type": "int(11)", "nullable": true, "default": 0, "note": "INTEGER only, inconsistent with net_quantity's DOUBLE type"},
+        {"name": "status", "type": "enum('draft','converted')", "nullable": false, "default": "draft"},
+        {"name": "changed_value", "type": "double", "nullable": true, "default": 0},
+        {"name": "adjusted_value", "type": "double", "nullable": true, "default": 0}
+      ],
+      "unique_constraints": "NONE beyond PRIMARY KEY - no posting-key/idempotency uniqueness of any kind.",
+      "soft_deletes": false
+    },
+    "purchase_stock_adjustment_reasons": {
+      "engine": "InnoDB",
+      "columns": [
+        {"name": "id", "type": "int(10) unsigned", "nullable": false, "key": "PRIMARY"},
+        {"name": "company_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> companies.id, ON DELETE CASCADE"},
+        {"name": "name", "type": "varchar(256)", "nullable": false}
+      ]
+    },
+    "purchase_product_histories": {
+      "engine": "InnoDB",
+      "role": "Generic audit-log table for product-related history entries; label/details are free-text, type is a free-text category (not an enum).",
+      "columns": [
+        {"name": "id", "type": "int(10) unsigned", "nullable": false, "key": "PRIMARY"},
+        {"name": "company_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> companies.id, ON DELETE CASCADE"},
+        {"name": "purchase_product_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> products.id, ON DELETE CASCADE"},
+        {"name": "user_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> users.id, ON DELETE CASCADE"},
+        {"name": "label", "type": "text", "nullable": true},
+        {"name": "details", "type": "text", "nullable": true},
+        {"name": "type", "type": "text", "nullable": true, "note": "free text, not an enum - despite the name overlap this is NOT the same field as products.type or purchase_stock_adjustments.type"}
+      ]
+    },
+    "purchase_inventory_histories": {
+      "engine": "InnoDB",
+      "role": "Audit-log table tied to a purchase_inventory_adjustment header, records the net/delta values applied.",
+      "columns": [
+        {"name": "id", "type": "int(10) unsigned", "nullable": false, "key": "PRIMARY"},
+        {"name": "company_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> companies.id, ON DELETE CASCADE"},
+        {"name": "inventory_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> purchase_inventory_adjustment.id, ON DELETE CASCADE"},
+        {"name": "user_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> users.id, ON DELETE CASCADE"},
+        {"name": "product_name", "type": "varchar(191)", "nullable": true, "note": "denormalized product name snapshot"},
+        {"name": "net_quantity", "type": "double", "nullable": true},
+        {"name": "quantity_adjustment", "type": "int(11)", "nullable": true, "default": 0},
+        {"name": "changed_value", "type": "double", "nullable": true, "default": 0},
+        {"name": "adjusted_value", "type": "double", "nullable": true, "default": 0},
+        {"name": "purchase_inventory_files_id", "type": "int(10) unsigned", "nullable": true, "key": "FK -> purchase_inventory_files.id, ON DELETE CASCADE"},
+        {"name": "label", "type": "text", "nullable": true},
+        {"name": "details", "type": "text", "nullable": true}
+      ]
+    },
+    "purchase_orders": {
+      "engine": "InnoDB",
+      "columns_of_interest": [
+        {"name": "purchase_status", "type": "enum('draft','open','issued','accepted','rejected','canceled','closed')", "nullable": false, "default": "open"},
+        {"name": "billed_status", "type": "enum('billed','unbilled')", "nullable": false, "default": "unbilled"},
+        {"name": "delivery_status", "type": "enum('delivered','delivery_failed','in_transaction','not_started')", "nullable": false, "default": "not_started", "note": "tracked at the PO HEADER level, not per line-item - partial delivery of some lines but not others has no schema representation"}
+      ],
+      "unique_constraints": "purchase_orders_company_id_number_unique on (company_id, purchase_order_number) - correctly company-scoped, consistent with Phase A's numbering pattern.",
+      "soft_deletes": false
+    },
+    "purchase_items": {
+      "engine": "InnoDB",
+      "columns_of_interest": [
+        {"name": "quantity", "type": "double", "nullable": false, "default": 0},
+        {"name": "type", "type": "enum('item','discount','tax')", "nullable": false, "default": "item", "note": "line items are mixed with discount/tax pseudo-lines in the same table - any stock-quantity read must filter type='item'"}
+      ]
+    },
+    "order_items": {"columns_of_interest": [{"name": "quantity", "type": "double", "nullable": false}, {"name": "type", "type": "enum('item','discount','tax')", "nullable": false, "default": "item"}]},
+    "estimate_items": {"columns_of_interest": [{"name": "quantity", "type": "double", "nullable": false}, {"name": "type", "type": "enum('item','discount','tax')", "nullable": false, "default": "item"}]},
+    "invoice_items": {"columns_of_interest": [{"name": "quantity", "type": "double", "nullable": false}, {"name": "type", "type": "enum('item','discount','tax')", "nullable": false, "default": "item"}]},
+    "invoice_recurring_items": {"columns_of_interest": [{"name": "quantity", "type": "double", "nullable": false}, {"name": "type", "type": "enum('item','discount','tax')", "nullable": false, "default": "item"}]}
+  },
+  "pre_existing_warehouse_bin_batch_serial_ledger_tables": "NONE. Confirmed by SHOW TABLES LIKE across %warehouse%, %batch%, %serial%, %ledger%, %movement% - Phase 1 is greenfield for all of these; no naming or schema conflicts to reconcile.",
+  "fk_delete_rule_findings": {
+    "purchase_stock_adjustments.product_id -> products.id": "CASCADE - deleting a product today hard-deletes its entire stock-adjustment history. Direct precedent this must NOT be repeated for the new stock_movements ledger.",
+    "purchase_items.product_id -> products.id": "CASCADE",
+    "purchase_vendor_items.product_id -> products.id": "CASCADE",
+    "order_items.product_id -> products.id": "SET NULL - inconsistent with the purchase-side CASCADE behavior above; the sales side preserves the line item and nulls the reference instead of deleting it.",
+    "estimate_items.product_id -> products.id": "SET NULL",
+    "invoice_items.product_id -> products.id": "SET NULL",
+    "purchase_inventory_histories.inventory_id -> purchase_inventory_adjustment.id": "CASCADE"
+  },
+  "data_profile_civicdemo": {
+    "note": "civicdemo carries essentially no inventory-relevant data - consistent with Phase A/A.1's findings for other document types. Counts and safe aggregates only; no names/descriptions reproduced here.",
+    "companies": 1,
+    "products": {"total": 1, "goods": 1, "service": 0, "track_inventory_1": 1, "track_inventory_0": 0, "null_company_id": 0, "null_unit_id": 0, "null_or_empty_sku": 0, "negative_opening_stock": 0, "zero_opening_stock": 0, "null_opening_stock": 0, "fractional_opening_stock": 0, "id_1_opening_stock_value": 25},
+    "unit_types": {"total": 1, "default_flagged": 1},
+    "purchase_inventory_adjustment": {"total": 1},
+    "purchase_stock_adjustments": {"total": 1, "note": "the single row has quantity_adjustment=0 and net_quantity=25 (matches products.id=1's opening_stock exactly) and status='converted' - strongly suggests this row was auto-created to record the product's opening stock at creation time, not a manual adjustment. Confirmed against code in stock-semantics-audit.md."},
+    "purchase_product_histories": {"total": 1},
+    "purchase_inventory_histories": {"total": 1},
+    "purchase_orders": 0,
+    "purchase_items": 0,
+    "purchase_bills": 0,
+    "purchase_vendors": 0,
+    "purchase_vendor_credits": 0,
+    "orders": 0,
+    "order_items": 0,
+    "estimates": 0,
+    "estimate_items": 0,
+    "invoices": 0,
+    "invoice_items": 0,
+    "product_files": 0,
+    "purchase_inventory_files": 0,
+    "purchase_item_images": 0,
+    "purchase_order_files": 0,
+    "duplicate_skus_within_company": 0,
+    "sku_reused_across_companies": 0,
+    "cross_tenant_mismatches_purchase_stock_adjustments_vs_products": 0,
+    "orphaned_products_company_id": 0,
+    "orphaned_purchase_stock_adjustments_product_id": 0,
+    "production_volume_conclusion": "Effectively zero. Migration/backfill from civicdemo's own data is trivial in volume, but the migration plan is written for general production readiness, not sized to this instance."
+  },
+  "soft_vs_hard_delete": {
+    "products": "hard delete (no deleted_at column)",
+    "purchase_orders": "hard delete",
+    "purchase_items": "hard delete",
+    "order_items": "hard delete",
+    "estimate_items": "hard delete",
+    "invoice_items": "hard delete",
+    "purchase_stock_adjustments": "hard delete",
+    "companies": "hard delete",
+    "conclusion": "No soft-delete convention exists anywhere in this cluster of tables. The new ledger must not assume soft-delete cascade protection - deletions are real and immediate unless a table's own migration adds deleted_at."
+  }
+}

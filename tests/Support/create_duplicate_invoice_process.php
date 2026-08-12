@@ -47,6 +47,14 @@ if ($userId < 1 || $companyId < 1) {
 // reachable outside the normal PHPUnit bootstrap.
 try {
     App\Support\Testing\DatabaseSafetyGuard::ensureSafeToDestroy();
+    $__envSummary = App\Support\Testing\DatabaseSafetyGuard::resolvedEnvironmentSummary();
+    fwrite(STDERR, sprintf(
+        "[env-check] app_env=%s connection=%s database=%s host=%s\n",
+        $__envSummary['app_env'],
+        $__envSummary['connection'],
+        $__envSummary['database'],
+        $__envSummary['host']
+    ));
 } catch (\App\Support\Testing\UnsafeTestDatabaseException $e) {
     fwrite(STDERR, "Refusing to run: {$e->getMessage()}\n");
     exit(1);

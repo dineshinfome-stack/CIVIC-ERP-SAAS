@@ -52,8 +52,31 @@ class PurchaseVendorItemsBackfillMigrationTest extends TestCase
 
         DB::table('purchase_vendor_credits')->whereIn('id', $this->createdCreditIds)->delete();
         DB::table('purchase_vendors')->whereIn('company_id', $this->createdCompanyIds)->delete();
-        DB::table('currencies')->whereIn('company_id', $this->createdCompanyIds)->delete();
-        DB::table('companies')->whereIn('id', $this->createdCompanyIds)->delete();
+        // No explicit `currencies` cleanup: currencies.company_id has
+        // ON DELETE CASCADE, so it is removed automatically by the
+        // Company::delete() below. Deliberately not a raw
+        // DB::table('currencies')->whereIn('company_id', ...)->delete() -
+        // beyond bypassing CompanyObserver (see the comment below),
+        // bulk-deleting currencies by the company_id foreign-key column
+        // while this company also owns a Phase 1A row (warehouses/
+        // inventory_settings, RESTRICT FKs on the same company_id ->
+        // companies.id parent) triggers a confirmed MariaDB 10.4.32
+        // InnoDB quirk: SQLSTATE 23000/1451 "cannot delete a parent row"
+        // misattributed to the unrelated RESTRICT constraint, even
+        // though companies itself is never touched. Deleting by primary
+        // key - either Currency::destroy($id) as the real
+        // CurrencySettingController::destroy() does, or letting
+        // Company::delete()'s own CASCADE remove the row, as here - does
+        // not exhibit this. Confirmed empirically during Phase 1A UI/
+        // regression verification, not deduced from documentation.
+        //
+        // Company::delete() per row (not a bulk query-builder delete) so
+        // CompanyObserver::deleting() fires for each and cleans up the
+        // inventory_settings row Phase 1A now creates for every company -
+        // a raw/bulk DB::table('companies')->delete() bypasses that
+        // observer and is rejected by inventory_settings' RESTRICT
+        // foreign key (docs/erp/phase-1/proposed-architecture.md §14d).
+        \App\Models\Company::withoutGlobalScopes()->whereIn('id', $this->createdCompanyIds)->get()->each->delete();
 
         parent::tearDown();
     }
