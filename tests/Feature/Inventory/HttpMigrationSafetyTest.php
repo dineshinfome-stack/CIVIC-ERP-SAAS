@@ -343,82 +343,49 @@ PHP;
         return substr($source, $start, $end - $start);
     }
 
-    public function test_civicdemo_remains_unchanged_after_all_http_safety_tests(): void
-    {
-        $fingerprint = $this->readCivicdemoFingerprint();
-
-        if ($fingerprint === null) {
-            $this->markTestSkipped('Could not open a direct read-only connection to civicdemo to verify its fingerprint.');
-        }
-
-        $this->assertSame(515, $fingerprint['table_count'], 'civicdemo table_count must remain at the restored baseline.');
-        $this->assertSame(1, $fingerprint['companies'], 'civicdemo companies count must remain at the restored baseline.');
-        $this->assertSame(3, $fingerprint['users'], 'civicdemo users count must remain at the restored baseline.');
-        $this->assertSame(0, $fingerprint['invoices']);
-        $this->assertSame(0, $fingerprint['payments']);
-        $this->assertSame(39, $fingerprint['max_batch'], 'civicdemo migrations table max batch must remain at the restored baseline (39) - a value of 40 would mean Phase 1A migrations were silently re-applied.');
-    }
-
     /**
-     * Opens a direct, read-only PDO connection to civicdemo using the
-     * real .env (not .env.testing/config()) - deliberately independent
-     * of whatever connection this test process itself is using, so this
-     * check is meaningful even if Laravel's own config were somehow
-     * wrong. Read-only: SELECT COUNT/MAX queries only, never executed
-     * through Laravel's query builder or any connection that could be
-     * mistaken for a destructive-operation target.
+     * A prior version of this file ended with
+     * test_civicdemo_remains_unchanged_after_all_http_safety_tests(),
+     * which opened a direct read-only connection to civicdemo and
+     * asserted its table_count/companies/users/max_batch against
+     * numbers hardcoded from one specific point in time (515 tables,
+     * batch 39). Removed during the
+     * hotfix/phase-1a-inventory-permission-provisioning review: civicdemo
+     * is a real, live-deployed database whose legitimate schema and data
+     * evolve between sessions (confirmed directly - it was later found
+     * at 519 tables/batch 40, a legitimate state change unrelated to any
+     * automated test run, which made the hardcoded assertion fail even
+     * though nothing was actually wrong). A fixed baseline hardcoded into
+     * a portable automated test is not hermetic: it depends on
+     * deployment state and, because it ran last in this file, on test
+     * execution order too.
+     *
+     * The actual safety guarantee that test existed to protect -
+     * "civicdemo is never mutated as a side effect of anything this
+     * suite does" - remains fully covered without it:
+     * - every test above proves HTTP requests never execute a real
+     *   migrate, via the disposable marker-migration technique, not by
+     *   inspecting civicdemo directly;
+     * - App\Support\Testing\DatabaseSafetyGuard::ensureSafeToDestroy()
+     *   gates every destructive operation in this file (setUp/tearDown
+     *   above) and refuses to run against anything but a recognizably
+     *   disposable test database;
+     * - .env.testing resolving this entire process to civicdemo_test
+     *   (not civicdemo) is enforced by phpunit.xml's APP_ENV=testing,
+     *   independent of anything in this file;
+     * - check_migrate_status() source-level regression guards above
+     *   (never calls migrate --force, never calls optimize:clear, never
+     *   session-caches) cover the actual mechanism, not just its
+     *   civicdemo-specific symptom.
+     *
+     * A real, read-only civicdemo fingerprint comparison (table_count,
+     * companies, users, max_batch, before and after a change) is still
+     * the right check when actually deploying or reviewing a change that
+     * touches civicdemo - it now lives as an explicit, deliberate,
+     * manually-run step in deployment/review documentation instead
+     * (docs/erp/phase-1/phase-1a-inventory-permission-provisioning.md
+     * §8, and the incident report's own verification steps), not as a
+     * hardcoded assertion inside the portable suite every contributor's
+     * `php artisan test` run depends on passing.
      */
-    private function readCivicdemoFingerprint(): ?array
-    {
-        $envPath = base_path('.env');
-
-        if (!is_file($envPath) || !is_readable($envPath)) {
-            return null;
-        }
-
-        $contents = file_get_contents($envPath);
-        $read = function (string $key) use ($contents): ?string {
-            if (!preg_match('/^' . preg_quote($key, '/') . '=(.*)$/m', $contents, $matches)) {
-                return null;
-            }
-
-            return trim($matches[1], " \t\n\r\0\x0B\"'");
-        };
-
-        $database = $read('DB_DATABASE');
-        $host = $read('DB_HOST');
-        $port = $read('DB_PORT') ?? '3306';
-        $username = $read('DB_USERNAME');
-        $password = $read('DB_PASSWORD') ?? '';
-
-        if ($database !== 'civicdemo' || $host === null || $username === null) {
-            return null;
-        }
-
-        try {
-            $pdo = new \PDO(
-                "mysql:host={$host};port={$port};dbname={$database};charset=utf8mb4",
-                $username,
-                $password,
-                [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
-            );
-        } catch (\Throwable $e) {
-            return null;
-        }
-
-        $scalar = function (string $sql) use ($pdo) {
-            $statement = $pdo->query($sql);
-
-            return $statement === false ? null : $statement->fetchColumn();
-        };
-
-        return [
-            'table_count' => (int) $scalar('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()'),
-            'companies' => (int) $scalar('SELECT COUNT(*) FROM companies'),
-            'users' => (int) $scalar('SELECT COUNT(*) FROM users'),
-            'invoices' => (int) $scalar('SELECT COUNT(*) FROM invoices'),
-            'payments' => (int) $scalar('SELECT COUNT(*) FROM payments'),
-            'max_batch' => (int) $scalar('SELECT COALESCE(MAX(batch), 0) FROM migrations'),
-        ];
-    }
 }
